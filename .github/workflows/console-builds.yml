@@ -1,0 +1,89 @@
+name: Console Builds
+
+on:
+  push:
+    branches: [dsi-jit]
+    paths:
+      - "src/**"
+      - "include/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/console-builds.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: console-builds-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-dsi:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Configure and build DSi
+        run: |
+          /opt/devkitpro/portlibs/nds/bin/arm-none-eabi-cmake -S . -B build/dsi \
+            -DCMAKE_BUILD_TYPE=Release -DREGML_DSI=ON -DBUILD_TESTING=OFF
+          cmake --build build/dsi -j
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regml-dsi
+          path: build/dsi/regml.nds
+
+  build-wiiu:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitppc:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Configure and build Wii U
+        run: |
+          /opt/devkitpro/portlibs/wiiu/bin/powerpc-eabi-cmake -S . -B build/wiiu \
+            -DCMAKE_BUILD_TYPE=Release -DREGML_WIIU=ON -DBUILD_TESTING=OFF
+          cmake --build build/wiiu -j
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regml-wiiu
+          path: build/wiiu/regml.wuhb
+
+  publish:
+    needs: [build-dsi, build-wiiu]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Publish console-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view console-latest >/dev/null 2>&1 || \
+            gh release create console-latest --title "Console Latest" --notes "Latest DSi and Wii U builds" --latest=false
+          gh release upload console-latest --clobber \
+            dist/regml-dsi/regml.nds \
+            dist/regml-wiiu/regml.wuhb
+
+      - name: Trigger website deploy
+        env:
+          DISPATCH_TOKEN: ${{ secrets.PREPROCESSOR_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$DISPATCH_TOKEN" ]; then
+            echo "PREPROCESSOR_DISPATCH_TOKEN not set, skipping"
+            exit 0
+          fi
+          curl -sfL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $DISPATCH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository_owner }}/website/dispatches" \
+            -d '{"event_type":"wasm-updated"}'

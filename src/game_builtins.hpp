@@ -559,7 +559,7 @@ return std::monostate{};
                 const auto &constructor_name = linked.functions[symbol_id].name;
 #if REGML_WIIU
                 wiiu_load_trace(std::string("new-object symbol=") + std::to_string(symbol_id) +
-                                " name=" + constructor_name);
+                                " name=" + std::string(constructor_name));
 #endif
                 auto object = make_struct();
 #if REGML_WIIU

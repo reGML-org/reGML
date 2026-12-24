@@ -3180,15 +3180,20 @@ void Canvas::line(double x1, double y1, double x2, double y2, double width) {
     }
 #elif REGML_DSI
     if (gpu_) {
-        const double dx = x2 - x1, dy = y2 - y1, length = std::hypot(dx, dy);
-        if (length == 0) {
-            dsi_gpu_box(x1, y1, width, width, (alpha_ << 24) | rgb_);
+        const float fx1 = static_cast<float>(x1), fy1 = static_cast<float>(y1);
+        const float fx2 = static_cast<float>(x2), fy2 = static_cast<float>(y2);
+        const float fw = static_cast<float>(width);
+        const float dx = fx2 - fx1, dy = fy2 - fy1;
+        const float len_sq = dx * dx + dy * dy;
+        const unsigned rgba = (alpha_ << 24) | rgb_;
+        if (len_sq == 0.0f) {
+            dsi_gpu_box(fx1, fy1, fw, fw, rgba);
             return;
         }
-        const double nx = -dy / length * width / 2, ny = dx / length * width / 2;
-        const unsigned rgba = (alpha_ << 24) | rgb_;
-        dsi_gpu_triangle(x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, rgba);
-        dsi_gpu_triangle(x1 + nx, y1 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, rgba);
+        const float inv_len = 0.5f * fw / std::sqrt(len_sq);
+        const float nx = -dy * inv_len, ny = dx * inv_len;
+        dsi_gpu_triangle(fx1 + nx, fy1 + ny, fx2 + nx, fy2 + ny, fx2 - nx, fy2 - ny, rgba);
+        dsi_gpu_triangle(fx1 + nx, fy1 + ny, fx2 - nx, fy2 - ny, fx1 - nx, fy1 - ny, rgba);
         return;
     }
 #elif REGML_GLMODERN

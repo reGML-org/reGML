@@ -1434,7 +1434,15 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                 if (wait.count() > 0)
                     emscripten_sleep(static_cast<unsigned>(wait.count()));
 #else
-                std::this_thread::sleep_until(next);
+                const auto now = std::chrono::steady_clock::now();
+                if (now < next) {
+                    const auto coarse_end = next - std::chrono::milliseconds(2);
+                    if (now < coarse_end)
+                        std::this_thread::sleep_until(coarse_end);
+                    while (std::chrono::steady_clock::now() < next) {
+                        std::this_thread::yield();
+                    }
+                }
 #endif
             }
 #endif

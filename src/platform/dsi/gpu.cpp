@@ -1242,79 +1242,10 @@ void dsi_gpu_draw_sub_quads_fixed(int gl_id,
     if (gl_id <= 0 || !quads || count == 0 || (s_blend_enabled && alpha8 == 0)) {
         return;
     }
-    const std::int32_t vw_q8 = s_viewport_w << 8;
-    const std::int32_t vh_q8 = s_viewport_h << 8;
-    const std::uint32_t alpha5 = (static_cast<std::uint32_t>(alpha8) * 31u + 127u) / 255u;
-    const bool translucent = s_blend_enabled && alpha5 < 31u;
-    const std::uint32_t opaque_fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
-    const std::uint32_t color_key = tint & 0xFFFFFFu;
-    bool hw_ready = false;
-    bool in_batch = false;
     for (std::size_t i = 0; i < count; ++i) {
         const DsiSubQuad &q = quads[i];
-        if (q.w_q8 == 0 || q.h_q8 == 0) {
-            continue;
-        }
-        const std::int32_t x2_q8 = q.x_q8 + q.w_q8;
-        const std::int32_t y2_q8 = q.y_q8 + q.h_q8;
-        const std::int32_t min_x = (q.w_q8 >= 0) ? q.x_q8 : x2_q8;
-        const std::int32_t max_x = (q.w_q8 >= 0) ? x2_q8 : q.x_q8;
-        const std::int32_t min_y = (q.h_q8 >= 0) ? q.y_q8 : y2_q8;
-        const std::int32_t max_y = (q.h_q8 >= 0) ? y2_q8 : q.y_q8;
-        if (max_x <= 0 || min_x >= vw_q8 || max_y <= 0 || min_y >= vh_q8) {
-            continue;
-        }
-        if (translucent) {
-            if (in_batch) {
-                glEnd();
-                in_batch = false;
-            }
-            dsi_gpu_draw_sub_quad_fixed(gl_id, q.x_q8, q.y_q8, q.w_q8, q.h_q8, q.s0_q4, q.t0_q4,
-                                        q.s1_q4, q.t1_q4, tint, alpha8);
-            continue;
-        }
-        if (!hw_ready) {
-            ensure_hw_initialized();
-            hw_ready = true;
-        }
-        if (!in_batch) {
-            if (s_bound_gl_id != gl_id) {
-                s_bound_gl_id = gl_id;
-                glBindTexture(0, gl_id);
-            }
-            if (s_bound_poly_fmt != opaque_fmt) {
-                s_bound_poly_fmt = opaque_fmt;
-                glPolyFmt(opaque_fmt);
-            }
-            if (s_bound_color != color_key) {
-                s_bound_color = color_key;
-                const std::uint8_t r = static_cast<std::uint8_t>((tint >> 16) & 0xFFu);
-                const std::uint8_t g = static_cast<std::uint8_t>((tint >> 8) & 0xFFu);
-                const std::uint8_t b = static_cast<std::uint8_t>(tint & 0xFFu);
-                glColor3b(r, g, b);
-            }
-            glBegin(GL_QUAD);
-            ++s_frame_draw_calls;
-            ++s_flush_draw_calls;
-            in_batch = true;
-        }
-        const v16 z = next_depth();
-        const v16 vx0 = static_cast<v16>(std::clamp<std::int32_t>(q.x_q8 >> 3, -32768, 32767));
-        const v16 vy0 = static_cast<v16>(std::clamp<std::int32_t>(q.y_q8 >> 3, -32768, 32767));
-        const v16 vx1 = static_cast<v16>(std::clamp<std::int32_t>(x2_q8 >> 3, -32768, 32767));
-        const v16 vy1 = static_cast<v16>(std::clamp<std::int32_t>(y2_q8 >> 3, -32768, 32767));
-        glTexCoord2t16(q.s0_q4, q.t0_q4);
-        glVertex3v16(vx0, vy0, z);
-        glTexCoord2t16(q.s1_q4, q.t0_q4);
-        glVertex3v16(vx1, vy0, z);
-        glTexCoord2t16(q.s1_q4, q.t1_q4);
-        glVertex3v16(vx1, vy1, z);
-        glTexCoord2t16(q.s0_q4, q.t1_q4);
-        glVertex3v16(vx0, vy1, z);
-        s_last_texture_id = static_cast<std::uint32_t>(gl_id);
-    }
-    if (in_batch) {
-        glEnd();
+        dsi_gpu_draw_sub_quad_fixed(gl_id, q.x_q8, q.y_q8, q.w_q8, q.h_q8, q.s0_q4, q.t0_q4,
+                                    q.s1_q4, q.t1_q4, tint, alpha8);
     }
 }
 

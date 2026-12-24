@@ -81,3 +81,6 @@ desktop.ini
 *.log
 *.tmp
 *.bak
+
+/preprocessor/
+/website/

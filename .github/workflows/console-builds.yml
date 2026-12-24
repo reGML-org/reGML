@@ -67,6 +67,7 @@ jobs:
       - name: Publish console-latest release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release view console-latest >/dev/null 2>&1 || \
             gh release create console-latest --title "Console Latest" --notes "Latest DSi and Wii U builds" --latest=false

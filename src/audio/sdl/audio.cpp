@@ -50,8 +50,8 @@ std::vector<std::size_t> audio_entries(const Package &package, const Chunk &chun
     }
     return out;
 }
-std::optional<std::filesystem::path> find_audio_file(const std::filesystem::path &directory,
-                                                     std::string_view filename) {
+std::optional<std::filesystem::path> find_audio_file_uncached(const std::filesystem::path &directory,
+                                                              std::string_view filename) {
     const std::filesystem::path relative_path(filename);
     if (relative_path.is_absolute() || has_device_prefix(filename)) {
         std::error_code error;
@@ -98,6 +98,29 @@ std::optional<std::filesystem::path> find_audio_file(const std::filesystem::path
         base = parent;
     }
     return {};
+}
+
+std::optional<std::filesystem::path> find_audio_file(const std::filesystem::path &directory,
+                                                     std::string_view filename) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, std::optional<std::filesystem::path>> cache;
+    std::string key;
+    const auto dir_str = directory.string();
+    key.reserve(dir_str.size() + 1 + filename.size());
+    key.append(dir_str);
+    key.push_back('\0');
+    key.append(filename);
+    {
+        std::scoped_lock lock(cache_mutex);
+        if (const auto it = cache.find(key); it != cache.end())
+            return it->second;
+    }
+    auto found = find_audio_file_uncached(directory, filename);
+    {
+        std::scoped_lock lock(cache_mutex);
+        cache.emplace(std::move(key), found);
+    }
+    return found;
 }
 
 std::filesystem::path resolve_audio_file(const std::filesystem::path &directory, std::string_view filename) {

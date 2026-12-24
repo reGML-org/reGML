@@ -784,8 +784,25 @@ class VideoWindow {
             int drawable_w = 640, drawable_h = 480;
             if (window_)
                 SDL_GL_GetDrawableSize(window_.get(), &drawable_w, &drawable_h);
-            glViewport(0, 0, drawable_w, drawable_h);
-            regml::glmodern::gl_gpu_set_viewport(session.canvas().width(), session.canvas().height());
+            const int game_w = std::max(1, session.canvas().width());
+            const int game_h = std::max(1, session.canvas().height());
+            int vp_x = 0, vp_y = 0, vp_w = std::max(1, drawable_w), vp_h = std::max(1, drawable_h);
+            if (static_cast<long long>(vp_w) * game_h > static_cast<long long>(vp_h) * game_w) {
+                vp_w = static_cast<int>((static_cast<long long>(vp_h) * game_w) / game_h);
+                vp_x = (drawable_w - vp_w) / 2;
+            } else {
+                vp_h = static_cast<int>((static_cast<long long>(vp_w) * game_h) / game_w);
+                vp_y = (drawable_h - vp_h) / 2;
+            }
+            if (regml::glmodern::glDisable)
+                regml::glmodern::glDisable(GL_SCISSOR_TEST);
+            glViewport(0, 0, std::max(1, drawable_w), std::max(1, drawable_h));
+            if (regml::glmodern::glClearColor)
+                regml::glmodern::glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            if (regml::glmodern::glClear)
+                regml::glmodern::glClear(GL_COLOR_BUFFER_BIT);
+            glViewport(vp_x, vp_y, std::max(1, vp_w), std::max(1, vp_h));
+            regml::glmodern::gl_gpu_set_viewport(game_w, game_h);
             regml::glmodern::gl_gpu_begin();
 #elif REGML_GX2
             regml::gx2::gx2_gpu_set_viewport(session.canvas().width(), session.canvas().height());
@@ -796,6 +813,16 @@ class VideoWindow {
         session.tick(replay ? *replay : held_,
                      replay ? (replay_pressed ? *replay_pressed : KeyboardState{}) : pressed_);
         pressed_.fill(false);
+#if !REGML_WII && !REGML_WIIU && !REGML_DSI && !REGML_WEB
+        if (window_) {
+            const bool want_fs = session.fullscreen();
+            const bool is_fs = (SDL_GetWindowFlags(window_.get()) &
+                                (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0;
+            if (want_fs != is_fs) {
+                SDL_SetWindowFullscreen(window_.get(), want_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+            }
+        }
+#endif
     }
     const GamepadState &gamepad_state() const { return gamepad_; }
 

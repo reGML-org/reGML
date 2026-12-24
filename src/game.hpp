@@ -79,6 +79,7 @@ class GameSession {
     std::size_t vm_address() const;
     void mix_audio(std::span<float> output, double playback_rate = 1.0) noexcept;
     double speed() const;
+    bool fullscreen() const;
     std::vector<InstanceState> instance_states() const;
 #if REGML_DSI
     GameAudio &dsi_audio() noexcept;

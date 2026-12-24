@@ -9622,6 +9622,10 @@ void GameSession::mix_audio(std::span<float> output, double playback_rate) noexc
 double GameSession::speed() const {
     return value_number(impl_->engine.at("room_speed"));
 }
+bool GameSession::fullscreen() const {
+    const auto it = impl_->engine.find("window_fullscreen");
+    return it != impl_->engine.end() && value_number(it->second) != 0;
+}
 std::vector<GameSession::InstanceState> GameSession::instance_states() const {
     std::vector<InstanceState> result;
     for (const auto &i : impl_->instances)

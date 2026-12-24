@@ -19,13 +19,14 @@
 #include <malloc.h>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace regml::gx2 {
 namespace {
 
 constexpr std::size_t TEXTURE_CACHE_BUDGET_BYTES = 96u * 1024u * 1024u;
-constexpr int CIRCLE_SEGMENTS = 96;
+constexpr int CIRCLE_SEGMENTS = 32;
 constexpr double PI = 3.14159265358979323846;
 
 struct CachedTexture {
@@ -72,7 +73,7 @@ std::uint32_t s_last_texture_id = 0;
 std::uint32_t s_next_texture_id = 1;
 std::uint32_t s_next_surface_id = 1;
 std::uint32_t s_bound_surface_id = 0;
-std::vector<std::uint32_t> s_textures_used;
+std::unordered_set<std::uint32_t> s_textures_used;
 
 bool s_whbgfx_initialized = false;
 bool s_initialized = false;
@@ -152,9 +153,7 @@ const auto &unit_circle() {
 void record_texture_used(std::uint32_t tex_id) {
     if (s_last_texture_id != tex_id || s_textures_used.empty()) {
         s_last_texture_id = tex_id;
-        if (std::find(s_textures_used.begin(), s_textures_used.end(), tex_id) == s_textures_used.end()) {
-            s_textures_used.push_back(tex_id);
-        }
+        s_textures_used.insert(tex_id);
     }
 }
 
@@ -931,7 +930,7 @@ std::uint32_t gx2_gpu_last_texture_id() {
 }
 
 std::vector<std::uint32_t> gx2_gpu_textures_used() {
-    return s_textures_used;
+    return {s_textures_used.begin(), s_textures_used.end()};
 }
 
 std::uint32_t gx2_gpu_surface_create(int width, int height) {
@@ -1059,30 +1058,22 @@ void gx2_gpu_surface_bind(std::uint32_t surface_id, int width, int height) {
 
 void gx2_gpu_surface_clear(std::uint32_t argb) {
     if (!ensure_initialized()) return;
-    int clear_w = s_viewport_width;
-    int clear_h = s_viewport_height;
+    GX2ColorBuffer *cb = nullptr;
     if (s_bound_surface_id != 0) {
         auto it = s_surfaces.find(s_bound_surface_id);
         if (it == s_surfaces.end()) return;
-        clear_w = it->second->width;
-        clear_h = it->second->height;
-    } else if (!s_in_render) {
-        return;
+        cb = &it->second->color_buffer;
+    } else if (s_in_render) {
+        cb = WHBGfxGetTVColourBuffer();
     }
-
-    ensure_batch_started();
-    const bool prev_blend = s_batcher.blend_enabled();
-    const bool prev_alpha_test = s_batcher.alpha_test_enabled();
-    const float prev_alpha_ref = s_batcher.alpha_test_ref();
-    s_batcher.set_blend_enable(false);
-    s_batcher.set_alpha_test(false, 0.0f);
-    const std::uint32_t rgba = ((argb & 0x00ffffffu) << 8) | ((argb >> 24) & 0xffu);
-    s_batcher.draw_quad(nullptr, 0.0f, 0.0f,
-                        static_cast<float>(clear_w),
-                        static_cast<float>(clear_h),
-                        0.0f, 0.0f, 0.0f, 0.0f, rgba, 0.0f);
-    s_batcher.set_alpha_test(prev_alpha_test, prev_alpha_ref);
-    s_batcher.set_blend_enable(prev_blend);
+    if (!cb) return;
+    gx2_gpu_flush();
+    const float a = static_cast<float>((argb >> 24) & 0xffu) * (1.0f / 255.0f);
+    const float r = static_cast<float>((argb >> 16) & 0xffu) * (1.0f / 255.0f);
+    const float g = static_cast<float>((argb >> 8) & 0xffu) * (1.0f / 255.0f);
+    const float b = static_cast<float>(argb & 0xffu) * (1.0f / 255.0f);
+    GX2ClearColor(cb, r, g, b, a);
+    GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
     mark_draw_dirty();
 }
 

@@ -1288,6 +1288,23 @@ bool GameAssets::page_dimensions(int id, int &width, int &height) {
             }
         }
     }
+    if (page.format == TextureFormat::qoi && page.external_file.empty()) {
+        if (const auto *txtr = package_.find_chunk("TXTR")) {
+            const auto chunk_end = txtr->data_offset + txtr->size;
+            if (page.png <= chunk_end && chunk_end - page.png >= 12) {
+                const auto hdr = package_.read_bytes(page.png, 12);
+                if (std::memcmp(hdr.data(), "fioq", 4) == 0) {
+                    const auto pw = read_le16(hdr.data() + 4);
+                    const auto ph = read_le16(hdr.data() + 6);
+                    if (pw > 0 && ph > 0 && pw <= 8192 && ph <= 8192) {
+                        page.width = width = static_cast<int>(pw);
+                        page.height = height = static_cast<int>(ph);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     const auto &loaded = load_page(id);
     width = loaded.width;
     height = loaded.height;
@@ -3557,6 +3574,32 @@ void GameAssets::draw_sprite_part(Canvas &canvas,
         if (glmodern::gl_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h, u0, v0, u1, v1, tint, alpha, base_key))
             return;
 #elif REGML_GX2
+        if (r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
+            const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
+                                  (static_cast<std::uint32_t>(r.page) + 1U);
+            int page_w = 0, page_h = 0;
+            bool cached = gx2::gx2_gpu_has_cached_image(page_key) && page_dimensions(r.page, page_w, page_h);
+            if (!cached) {
+                const auto &page = load_page(r.page);
+                page_w = page.width;
+                page_h = page.height;
+                if (page_w > 0 && page_h > 0 && !page.pixels.empty()) {
+                    gx2::gx2_gpu_preload_image(page.pixels, page.width, 0, 0, page_w, page_h, page_key);
+                    cached = gx2::gx2_gpu_has_cached_image(page_key);
+                }
+            }
+            if (page_w > 0 && page_h > 0 && cached) {
+                const float inv_w = 1.0f / static_cast<float>(page_w);
+                const float inv_h = 1.0f / static_cast<float>(page_h);
+                const float pu0 = (static_cast<float>(r.x) + static_cast<float>(ix - r.tx) * r.w / r.tw) * inv_w;
+                const float pv0 = (static_cast<float>(r.y) + static_cast<float>(iy - r.ty) * r.h / r.th) * inv_h;
+                const float pu1 = (static_cast<float>(r.x) + static_cast<float>(ir - r.tx) * r.w / r.tw) * inv_w;
+                const float pv1 = (static_cast<float>(r.y) + static_cast<float>(ib - r.ty) * r.h / r.th) * inv_h;
+                if (gx2::gx2_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h, pu0, pv0, pu1, pv1, tint,
+                                                  alpha, page_key))
+                    return;
+            }
+        }
         if (!gx2::gx2_gpu_has_cached_image(base_key)) {
             int src_x = 0, src_y = 0;
             const auto &page = region_pixels(r, src_x, src_y);

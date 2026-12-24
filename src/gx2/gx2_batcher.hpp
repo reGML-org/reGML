@@ -28,7 +28,7 @@ struct Gx2Mat4 {
 class Gx2Batcher {
 public:
     static constexpr std::size_t MAX_BATCH_VERTICES = 2048 * 6;
-    static constexpr std::size_t RING_CAPACITY_VERTICES = 8192 * 6;
+    static constexpr std::size_t RING_CAPACITY_VERTICES = 32768 * 6;
 
     Gx2Batcher() = default;
     ~Gx2Batcher();
@@ -124,7 +124,7 @@ private:
     void upload_vertex_projection();
 
     static constexpr std::size_t UBO_SLOT_SIZE = 512;
-    static constexpr std::size_t UBO_SLOT_COUNT = 2048;
+    static constexpr std::size_t UBO_SLOT_COUNT = 8192;
 
     WHBGfxShaderGroup shader_group_{};
     bool shader_loaded_ = false;

@@ -2865,15 +2865,12 @@ void GameAssets::blit(Canvas &canvas,
             int page_w = 0, page_h = 0;
             bool cached = gx2::gx2_gpu_has_cached_image(page_key) && page_dimensions(r.page, page_w, page_h);
             if (!cached) {
-                const bool have_dims = page_dimensions(r.page, page_w, page_h);
-                if (!have_dims || (page_w <= 1024 && page_h <= 1024)) {
-                    const auto &page = load_page(r.page);
-                    page_w = page.width;
-                    page_h = page.height;
-                    if (page_w > 0 && page_h > 0 && !page.pixels.empty()) {
-                        gx2::gx2_gpu_preload_image(page.pixels, page.width, 0, 0, page_w, page_h, page_key);
-                        cached = gx2::gx2_gpu_has_cached_image(page_key);
-                    }
+                const auto &page = load_page(r.page);
+                page_w = page.width;
+                page_h = page.height;
+                if (page_w > 0 && page_h > 0 && !page.pixels.empty()) {
+                    gx2::gx2_gpu_preload_image(page.pixels, page.width, 0, 0, page_w, page_h, page_key);
+                    cached = gx2::gx2_gpu_has_cached_image(page_key);
                 }
             }
             if (page_w > 0 && page_h > 0 && cached) {

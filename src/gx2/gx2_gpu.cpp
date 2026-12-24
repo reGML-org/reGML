@@ -24,7 +24,7 @@
 namespace regml::gx2 {
 namespace {
 
-constexpr std::size_t TEXTURE_CACHE_BUDGET_BYTES = 256u * 1024u * 1024u;
+constexpr std::size_t TEXTURE_CACHE_BUDGET_BYTES = 96u * 1024u * 1024u;
 constexpr int CIRCLE_SEGMENTS = 96;
 constexpr double PI = 3.14159265358979323846;
 
@@ -60,6 +60,8 @@ std::unordered_map<std::uint64_t, std::unique_ptr<CachedTexture>> s_texture_cach
 std::vector<std::unique_ptr<CachedTexture>> s_transient_textures;
 std::vector<std::unique_ptr<CachedTexture>> s_retired_transient_textures;
 std::unordered_map<std::uint32_t, std::unique_ptr<Gx2Surface>> s_surfaces;
+std::vector<std::unique_ptr<Gx2Surface>> s_retired_surfaces;
+std::vector<std::unique_ptr<Gx2Surface>> s_retired_surfaces_prev;
 
 std::size_t s_cache_bytes = 0;
 std::size_t s_cache_clock = 0;
@@ -285,7 +287,6 @@ void evict_texture_cache_to_fit(std::size_t incoming_bytes) {
         return;
     }
     flush_for_texture_mutation();
-    GX2DrawDone();
     while (!s_texture_cache.empty() &&
            (s_cache_bytes > TEXTURE_CACHE_BUDGET_BYTES ||
             incoming_bytes > TEXTURE_CACHE_BUDGET_BYTES - s_cache_bytes)) {
@@ -356,7 +357,6 @@ CachedTexture *upload_texture(std::uint64_t key,
     const std::size_t align = tex.surface.alignment ? tex.surface.alignment : 64u;
     const std::size_t alloc_size = ((tex.surface.imageSize + align - 1u) / align) * align;
 
-    flush_for_texture_mutation();
     if (key != 0) {
         evict_texture_cache_to_fit(alloc_size);
     }
@@ -366,10 +366,24 @@ CachedTexture *upload_texture(std::uint64_t key,
         s_batcher.flush();
         GX2DrawDone();
         s_retired_transient_textures.clear();
-        for (auto it = s_texture_cache.begin(); it != s_texture_cache.end();) {
-            s_batcher.forget_texture(&it->second->tex);
-            s_cache_bytes -= std::min(s_cache_bytes, it->second->byte_size);
-            it = s_texture_cache.erase(it);
+        s_retired_surfaces_prev.clear();
+        s_retired_surfaces.clear();
+        entry->pixels = static_cast<std::uint8_t *>(memalign(align, alloc_size));
+    }
+    if (!entry->pixels) {
+        std::size_t freed = 0;
+        const std::size_t target = std::max(alloc_size * 2, static_cast<std::size_t>(16u * 1024u * 1024u));
+        while (!s_texture_cache.empty() && freed < target) {
+            auto oldest = std::min_element(s_texture_cache.begin(), s_texture_cache.end(),
+                                           [](const auto &a, const auto &b) {
+                                               return a.second->last_used < b.second->last_used;
+                                           });
+            if (oldest == s_texture_cache.end()) break;
+            s_batcher.forget_texture(&oldest->second->tex);
+            const std::size_t sz = std::min(s_cache_bytes, oldest->second->byte_size);
+            s_cache_bytes -= sz;
+            freed += sz;
+            s_texture_cache.erase(oldest);
         }
         entry->pixels = static_cast<std::uint8_t *>(memalign(align, alloc_size));
         if (!entry->pixels)
@@ -498,6 +512,8 @@ void gx2_gpu_begin() {
 
     s_retired_transient_textures.clear();
     s_retired_transient_textures.swap(s_transient_textures);
+    s_retired_surfaces_prev.clear();
+    s_retired_surfaces_prev.swap(s_retired_surfaces);
     WHBGfxBeginRender();
     WHBGfxBeginRenderTV();
     WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -977,14 +993,9 @@ void gx2_gpu_surface_destroy(std::uint32_t surface_id) {
     if (it == s_surfaces.end()) return;
     if (s_bound_surface_id == surface_id) {
         gx2_gpu_surface_bind(0, s_main_width, s_main_height);
-    } else {
-        gx2_gpu_flush();
     }
-    GX2DrawDone();
     s_batcher.forget_texture(&it->second->texture);
-    if (it->second->image) {
-        std::free(it->second->image);
-    }
+    s_retired_surfaces.push_back(std::move(it->second));
     s_surfaces.erase(it);
 }
 

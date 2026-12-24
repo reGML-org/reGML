@@ -1,12 +1,12 @@
 #pragma once
 #include "audio/sdl/audio.hpp"
 #include <SDL2/SDL.h>
+#include <deque>
 #include <unordered_set>
 
 namespace regml {
 struct GameAudio::AsyncState {
     struct Task {
-        AsyncState *state;
         int sound;
         std::filesystem::path path;
         const Package *package;
@@ -33,10 +33,13 @@ struct GameAudio::AsyncState {
     std::vector<Completion> take_completed();
 
   private:
-    static int thread_entry(void *context);
-    static int decode_thread(void *context);
-    SDL_mutex *mutex_ = nullptr;
-    std::vector<SDL_Thread *> threads_;
+    static int worker_entry(void *context);
+    void worker_loop();
+    mutable SDL_mutex *mutex_ = nullptr;
+    SDL_cond *cond_ = nullptr;
+    SDL_Thread *worker_ = nullptr;
+    bool stopping_ = false;
+    std::deque<Task> queue_;
     std::vector<Completion> completed_;
     std::unordered_set<int> pending_;
 };

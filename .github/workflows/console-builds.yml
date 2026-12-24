@@ -45,6 +45,9 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Install Wii U libraries
+        run: dkp-pacman -S --noconfirm --needed wiiu-dev wiiu-sdl2 ppc-libpng ppc-libvorbis ppc-bzip2
+
       - name: Configure and build Wii U
         run: |
           /opt/devkitpro/portlibs/wiiu/bin/powerpc-eabi-cmake -S . -B build/wiiu \

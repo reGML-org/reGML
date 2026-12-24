@@ -28,10 +28,13 @@ int main(int argc, char **argv) {
         return "/vol/external01/reGML/data.win";
     }();
     regml::PlayOptions options;
+    options.opengl = true;
     options.save_directory = regml::wiiu_save_directory();
     const auto game_directory = package.parent_path();
-    if (std::filesystem::exists(game_directory / "regml-gx2gl.enabled") ||
-        std::filesystem::exists(game_directory / "regml-opengl.enabled"))
+    if (std::filesystem::exists(game_directory / "regml-software.enabled"))
+        options.opengl = false;
+    else if (std::filesystem::exists(game_directory / "regml-gx2gl.enabled") ||
+             std::filesystem::exists(game_directory / "regml-opengl.enabled"))
         options.opengl = true;
     auto parse_speed = [](std::string_view text) -> double {
         if (text.ends_with('x') || text.ends_with('X'))

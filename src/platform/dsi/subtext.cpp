@@ -499,7 +499,7 @@ void dsi_subtext_init(const std::filesystem::path &dir) {
     const auto path = (dir / "regml-dsi.fontpack").string();
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
-        std::printf("Sin dialogos abajo: falta %s\n", path.c_str());
+        std::printf("No bottom text: missing %s\n", path.c_str());
         return;
     }
     try {
@@ -508,7 +508,7 @@ void dsi_subtext_init(const std::filesystem::path &dir) {
         std::uint8_t head[dsi_fontpack_header_bytes];
         if (!state->read_at(0, head, sizeof head) ||
             std::memcmp(head, dsi_fontpack_magic.data(), dsi_fontpack_magic.size()) != 0) {
-            std::printf("regml-dsi.fontpack es de otra version: generalo de nuevo\n");
+            std::printf("regml-dsi.fontpack is an older version: regenerate it\n");
             ::close(fd);
             return;
         }

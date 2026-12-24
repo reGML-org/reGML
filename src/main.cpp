@@ -396,6 +396,7 @@ int command(int argc, char **argv) {
         if (argc < 3)
             throw regml::Error(regml::ErrorKind::usage, "run requires a data.win path");
         regml::PlayOptions options;
+        options.opengl = true;
         for (int i = 3; i < argc; ++i) {
             const std::string_view flag = argv[i];
             if (flag == "--headless")

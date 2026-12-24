@@ -3,25 +3,47 @@
 #include <fstream>
 
 namespace regml {
-GameAudio::AsyncState::AsyncState() : mutex_(SDL_CreateMutex()) {
-    if (!mutex_)
-        throw Error(ErrorKind::io, "audio decode mutex creation failed");
+GameAudio::AsyncState::AsyncState()
+    : mutex_(SDL_CreateMutex()), cond_(SDL_CreateCond()) {
+    if (!mutex_ || !cond_) {
+        if (cond_) SDL_DestroyCond(cond_);
+        if (mutex_) SDL_DestroyMutex(mutex_);
+        throw Error(ErrorKind::io, "audio decode sync creation failed");
+    }
+    worker_ = SDL_CreateThread(worker_entry, "reGML audio decode", this);
+    if (!worker_) {
+        SDL_DestroyCond(cond_);
+        SDL_DestroyMutex(mutex_);
+        throw Error(ErrorKind::io, std::string("audio decoder thread: ") + SDL_GetError());
+    }
 }
 
 GameAudio::AsyncState::~AsyncState() {
-    for (auto *thread : threads_)
-        SDL_WaitThread(thread, nullptr);
+    SDL_LockMutex(mutex_);
+    stopping_ = true;
+    SDL_CondSignal(cond_);
+    SDL_UnlockMutex(mutex_);
+    if (worker_)
+        SDL_WaitThread(worker_, nullptr);
     for (const auto &item : completed_)
         delete item.clip;
+    SDL_DestroyCond(cond_);
     SDL_DestroyMutex(mutex_);
 }
 
 bool GameAudio::AsyncState::pending(int sound) const {
-    return pending_.contains(sound);
+    SDL_LockMutex(mutex_);
+    const bool result = pending_.contains(sound);
+    SDL_UnlockMutex(mutex_);
+    return result;
 }
+
 void GameAudio::AsyncState::finish(int sound) {
+    SDL_LockMutex(mutex_);
     pending_.erase(sound);
+    SDL_UnlockMutex(mutex_);
 }
+
 void GameAudio::AsyncState::post(Completion completion) {
     SDL_LockMutex(mutex_);
     completed_.push_back(std::move(completion));
@@ -34,14 +56,15 @@ void GameAudio::AsyncState::request(int sound,
                                     std::size_t embedded_offset,
                                     std::size_t embedded_size,
                                     bool has_embedded) {
-    auto task = std::make_unique<Task>(
-        Task{this, sound, std::move(path), &package, embedded_offset, embedded_size, has_embedded});
-    auto *thread = SDL_CreateThread(thread_entry, "reGML audio decode", task.get());
-    if (!thread)
-        throw Error(ErrorKind::io, std::string("audio decoder thread: ") + SDL_GetError());
+    SDL_LockMutex(mutex_);
+    if (pending_.contains(sound)) {
+        SDL_UnlockMutex(mutex_);
+        return;
+    }
     pending_.insert(sound);
-    threads_.push_back(thread);
-    task.release();
+    queue_.push_back(Task{sound, std::move(path), &package, embedded_offset, embedded_size, has_embedded});
+    SDL_CondSignal(cond_);
+    SDL_UnlockMutex(mutex_);
 }
 
 std::vector<GameAudio::AsyncState::Completion> GameAudio::AsyncState::take_completed() {
@@ -52,38 +75,51 @@ std::vector<GameAudio::AsyncState::Completion> GameAudio::AsyncState::take_compl
     return result;
 }
 
-int GameAudio::AsyncState::thread_entry(void *context) {
-    return decode_thread(context);
+int GameAudio::AsyncState::worker_entry(void *context) {
+    static_cast<AsyncState *>(context)->worker_loop();
+    return 0;
 }
 
-int GameAudio::AsyncState::decode_thread(void *context) {
-    std::unique_ptr<AsyncState::Task> task(static_cast<AsyncState::Task *>(context));
-    Clip *clip = nullptr;
-    std::string error;
-    try {
-        std::vector<std::uint8_t> bytes;
-        if (task->has_embedded) {
-            bytes = task->package->read_bytes(task->embedded_offset, task->embedded_size);
-        } else {
-            std::ifstream file(task->path, std::ios::binary | std::ios::ate);
-            if (!file)
-                throw Error(ErrorKind::io, "audio file missing: " + task->path.string());
-            const auto size = file.tellg();
-            if (size < 0 || size > 100'000'000)
-                throw Error(ErrorKind::unsupported, "audio file size exceeds limit");
-            bytes.resize(static_cast<std::size_t>(size));
-            file.seekg(0);
-            file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            if (!file)
-                throw Error(ErrorKind::io, "audio file read failed");
+void GameAudio::AsyncState::worker_loop() {
+    for (;;) {
+        Task task{};
+        SDL_LockMutex(mutex_);
+        while (queue_.empty() && !stopping_)
+            SDL_CondWait(cond_, mutex_);
+        if (queue_.empty() && stopping_) {
+            SDL_UnlockMutex(mutex_);
+            return;
         }
-        clip = decode(bytes).release();
-    } catch (const std::exception &exception) {
-        error = exception.what();
-    } catch (...) {
-        error = "audio decode failed";
+        task = std::move(queue_.front());
+        queue_.pop_front();
+        SDL_UnlockMutex(mutex_);
+
+        Clip *clip = nullptr;
+        std::string error;
+        try {
+            std::vector<std::uint8_t> bytes;
+            if (task.has_embedded) {
+                bytes = task.package->read_bytes(task.embedded_offset, task.embedded_size);
+            } else {
+                std::ifstream file(task.path, std::ios::binary | std::ios::ate);
+                if (!file)
+                    throw Error(ErrorKind::io, "audio file missing: " + task.path.string());
+                const auto size = file.tellg();
+                if (size < 0 || size > 100'000'000)
+                    throw Error(ErrorKind::unsupported, "audio file size exceeds limit");
+                bytes.resize(static_cast<std::size_t>(size));
+                file.seekg(0);
+                file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                if (!file)
+                    throw Error(ErrorKind::io, "audio file read failed");
+            }
+            clip = decode(std::move(bytes)).release();
+        } catch (const std::exception &exception) {
+            error = exception.what();
+        } catch (...) {
+            error = "audio decode failed";
+        }
+        post({task.sound, clip, std::move(error)});
     }
-    task->state->post({task->sound, clip, std::move(error)});
-    return 0;
 }
 } // namespace regml

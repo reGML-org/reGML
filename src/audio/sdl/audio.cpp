@@ -1029,10 +1029,25 @@ int GameAudio::play(int sound, bool loop, double priority) {
 #else
     auto *clip = load(sound);
 #endif
-    // On Wii U, an uncached sound has no Clip yet: keep a pending voice so the
-    // asynchronous decoder can attach the decoded clip when it completes.
     if (clip && clip->frames() == 0)
         return -1;
+    // Build Stream and queue async loads BEFORE locking voices_mutex_ so the
+    // real-time audio callback never stalls on SD card I/O or audiogroup loading.
+    std::shared_ptr<Stream> stream;
+    if (clip && (!clip->compressed.empty() || !clip->file_path.empty() || clip->package))
+        stream = std::make_shared<Stream>(*clip);
+#if REGML_WIIU
+    if (!clip && !async_->pending(sound)) {
+        const auto data = audio_data(*resource);
+        const auto audio_path =
+            data ? std::filesystem::path{}
+                 : find_audio_file(directory_, resource->filename).value_or(directory_ / resource->filename);
+        const auto &source_package = data ? *data->package : package_;
+        async_->request(sound, audio_path, source_package, data ? data->offset : 0,
+                        data ? data->length : 0, data.has_value());
+    }
+#endif
+    const auto group = sound_at(sound).group;
     std::scoped_lock lock(voices_mutex_);
     if (voices_.size() >= static_cast<std::size_t>(channels_)) {
         auto lowest = std::min_element(voices_.begin(), voices_.end(), [](const auto &a, const auto &b) {
@@ -1043,27 +1058,10 @@ int GameAudio::play(int sound, bool loop, double priority) {
         voices_.erase(lowest);
     }
     const int id = next_voice_++;
-    voices_[id] = {sound, clip, 0, 1, 1, priority, loop, false};
-    voices_[id].group = sound_at(sound).group;
-    if (clip && (!clip->compressed.empty() || !clip->file_path.empty() || clip->package))
-        voices_[id].stream = std::make_shared<Stream>(*clip);
-#if REGML_WIIU
-    if (!clip && !async_->pending(sound)) {
-        const auto &resource = sound_at(sound);
-        const auto data = audio_data(resource);
-        const auto audio_path =
-            data ? std::filesystem::path{}
-                 : find_audio_file(directory_, resource.filename).value_or(directory_ / resource.filename);
-        const auto &source_package = data ? *data->package : package_;
-        try {
-            async_->request(sound, audio_path, source_package, data ? data->offset : 0,
-                            data ? data->length : 0, data.has_value());
-        } catch (...) {
-            voices_.erase(id);
-            throw;
-        }
-    }
-#endif
+    auto &voice = voices_[id];
+    voice = {sound, clip, 0, 1, 1, priority, loop, false};
+    voice.group = group;
+    voice.stream = std::move(stream);
     return id;
 }
 void GameAudio::stop(int id) {
@@ -1323,7 +1321,7 @@ void GameAudio::dsi_load_pack() {
             dsi_by_name_.emplace(std::string(names.c_str() + e.name), i);
     }
     dsi_pack_path_ = path.string();
-    std::printf("Sonido: %u sonidos en regml-dsi.sndpack\n", static_cast<unsigned>(count));
+    std::printf("Audio: %u sounds in regml-dsi.sndpack\n", static_cast<unsigned>(count));
 }
 int GameAudio::dsi_entry_for(int id, const Sound &sound) const {
     if (dsi_entries_.empty())

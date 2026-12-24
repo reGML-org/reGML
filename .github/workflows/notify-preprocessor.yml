@@ -1,0 +1,32 @@
+name: Notify Preprocessor
+
+on:
+  push:
+    branches: [dsi-jit]
+    paths:
+      - "src/package.hpp"
+      - "src/package.cpp"
+      - "src/error.hpp"
+      - "src/error.cpp"
+      - "src/binary_view.hpp"
+      - "src/bit_cast.hpp"
+      - "src/dsi_sndpack.hpp"
+      - ".github/workflows/notify-preprocessor.yml"
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger preprocessor rebuild
+        env:
+          DISPATCH_TOKEN: ${{ secrets.PREPROCESSOR_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$DISPATCH_TOKEN" ]; then
+            echo "PREPROCESSOR_DISPATCH_TOKEN not set, skipping"
+            exit 0
+          fi
+          curl -sfL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $DISPATCH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository_owner }}/reGML-preprocessor/dispatches" \
+            -d '{"event_type":"regml-updated"}'

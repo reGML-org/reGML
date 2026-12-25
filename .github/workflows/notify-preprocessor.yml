@@ -2,7 +2,7 @@ name: Notify Preprocessor
 
 on:
   push:
-    branches: [dsi-jit]
+    branches: [master]
     paths:
       - "src/package.hpp"
       - "src/package.cpp"

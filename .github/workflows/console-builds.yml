@@ -2,7 +2,7 @@ name: Console Builds
 
 on:
   push:
-    branches: [dsi-jit]
+    branches: [master]
     paths:
       - "src/**"
       - "include/**"
@@ -73,7 +73,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release view console-latest >/dev/null 2>&1 || \
-            gh release create console-latest --title "Console Latest" --notes "Latest DSi and Wii U builds" --latest=false
+            gh release create console-latest --target master --title "Console Latest" --notes "Latest DSi and Wii U builds" --latest=false
           gh release upload console-latest --clobber \
             dist/regml-dsi/regml.nds \
             dist/regml-wiiu/regml.wuhb

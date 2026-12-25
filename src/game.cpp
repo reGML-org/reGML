@@ -4783,7 +4783,7 @@ struct GameSession::Impl {
             throw Error(ErrorKind::vm, "room ID out of range");
         if (depth == 0) {
 #if REGML_DSI
-            if (linked.lazy_programs && linked.decoded_program_bytes > 1024 * 1024)
+            if (linked.lazy_programs && linked.decoded_program_bytes > 512 * 1024)
                 linked.release_programs();
 #else
             linked.release_programs();
@@ -6713,8 +6713,8 @@ struct GameSession::Impl {
                 --depth;
 #if REGML_DSI
                 if (linked.lazy_programs &&
-                    ((depth == 0 && linked.decoded_program_bytes > 1024 * 1024) ||
-                     linked.decoded_program_bytes > 1536 * 1024))
+                    ((depth == 0 && linked.decoded_program_bytes > 512 * 1024) ||
+                     linked.decoded_program_bytes > 768 * 1024))
                     linked.release_programs(std::span<const std::size_t>(active_programs.data(), depth));
 #else
                 if (depth == 0)

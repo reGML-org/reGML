@@ -8491,7 +8491,6 @@ return std::log2(n(0));
                 copy->vars = self->vars;
                 copy->symbol_cache.clear();
                 copy->copy_builtins_from(*self);
-                copy->cached_vars = {};
                 copy->manual_depth = self->manual_depth;
                 copy->v_id = std::int32_t{copy->id};
                 copy->v_object_index = std::int32_t{copy->object};

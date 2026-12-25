@@ -1099,27 +1099,30 @@ void dsi_gpu_presented() {
     s_current_depth = kMinDepthV16;
 }
 
+[[gnu::section(".itcm"), gnu::target("arm")]]
 void dsi_gpu_box(double x, double y, double width, double height, std::uint32_t rgba) {
     if (width <= 0.0 || height <= 0.0) {
         return;
     }
-    const float fx = static_cast<float>(x);
-    const float fy = static_cast<float>(y);
-    const float fw = static_cast<float>(width);
-    const float fh = static_cast<float>(height);
-    const float fvw = s_viewport_wf;
-    const float fvh = s_viewport_hf;
-    const float cx0 = std::clamp(fx, 0.0f, fvw);
-    const float cy0 = std::clamp(fy, 0.0f, fvh);
-    const float cx1 = std::clamp(fx + fw, 0.0f, fvw);
-    const float cy1 = std::clamp(fy + fh, 0.0f, fvh);
-    if (cx1 <= cx0 || cy1 <= cy0) {
+    const std::int32_t vw_q8 = s_viewport_w << 8;
+    const std::int32_t vh_q8 = s_viewport_h << 8;
+    const std::int32_t fx_q8 = static_cast<std::int32_t>(static_cast<float>(x) * 256.0f);
+    const std::int32_t fy_q8 = static_cast<std::int32_t>(static_cast<float>(y) * 256.0f);
+    const std::int32_t fw_q8 = static_cast<std::int32_t>(static_cast<float>(width) * 256.0f);
+    const std::int32_t fh_q8 = static_cast<std::int32_t>(static_cast<float>(height) * 256.0f);
+    const std::int32_t cx0_q8 = fx_q8 < 0 ? 0 : (fx_q8 > vw_q8 ? vw_q8 : fx_q8);
+    const std::int32_t cy0_q8 = fy_q8 < 0 ? 0 : (fy_q8 > vh_q8 ? vh_q8 : fy_q8);
+    const std::int32_t rx1_q8 = fx_q8 + fw_q8;
+    const std::int32_t ry1_q8 = fy_q8 + fh_q8;
+    const std::int32_t cx1_q8 = rx1_q8 < 0 ? 0 : (rx1_q8 > vw_q8 ? vw_q8 : rx1_q8);
+    const std::int32_t cy1_q8 = ry1_q8 < 0 ? 0 : (ry1_q8 > vh_q8 ? vh_q8 : ry1_q8);
+    if (cx1_q8 <= cx0_q8 || cy1_q8 <= cy0_q8) {
         return;
     }
     ensure_hw_initialized();
     const Color4 c = unpack_argb(rgba);
-    if (s_frame_draw_calls == 0 && cx0 <= 0.0f && cy0 <= 0.0f &&
-        cx1 >= fvw && cy1 >= fvh && c.a == 255) {
+    if (s_frame_draw_calls == 0 && cx0_q8 <= 0 && cy0_q8 <= 0 &&
+        cx1_q8 >= vw_q8 && cy1_q8 >= vh_q8 && c.a == 255) {
         glClearColor(c.r >> 3, c.g >> 3, c.b >> 3, 31);
     }
     bool visible = false;
@@ -1146,10 +1149,10 @@ void dsi_gpu_box(double x, double y, double width, double height, std::uint32_t 
         glColor3b(c.r, c.g, c.b);
     }
 
-    const v16 x0 = to_v16(cx0);
-    const v16 y0 = to_v16(cy0);
-    const v16 x1 = to_v16(cx1);
-    const v16 y1 = to_v16(cy1);
+    const v16 x0 = to_v16_q8(cx0_q8);
+    const v16 y0 = to_v16_q8(cy0_q8);
+    const v16 x1 = to_v16_q8(cx1_q8);
+    const v16 y1 = to_v16_q8(cy1_q8);
     const v16 z = next_depth();
 
     if (!s_in_quad_stream) {
@@ -1680,6 +1683,7 @@ DsiTexHandle dsi_gpu_resolve_cached_image(std::uint64_t key) {
     return {tex->gl_id, tex->used_w, tex->used_h};
 }
 
+[[gnu::section(".itcm"), gnu::target("arm")]]
 void dsi_gpu_draw_sub_quad_fixed(int gl_id,
                                  std::int32_t x_q8,
                                  std::int32_t y_q8,

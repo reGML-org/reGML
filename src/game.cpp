@@ -93,7 +93,7 @@ bool has_device_prefix(std::string_view path) noexcept {
 }
 
 [[nodiscard]] inline Value narrow_real_to_value(double d) noexcept {
-    if (std::isfinite(d) && !std::signbit(d) && d >= -2147483648.0 && d <= 2147483647.0) {
+    if (std::isfinite(d) && !(d == 0.0 && std::signbit(d)) && d >= -2147483648.0 && d <= 2147483647.0) {
         const auto i = static_cast<std::int32_t>(d);
         if (static_cast<double>(i) == d)
             return Value{i};
@@ -231,7 +231,7 @@ template <class Factory> auto load_stage(std::string_view name, Factory factory)
         throw Error(ErrorKind::io, "out of memory while loading " + std::string(name));
     }
 }
-int number(const Value &v) {
+[[gnu::noinline, gnu::cold]] int number_slow(const Value &v) {
     const auto n = value_number(v);
     if (!std::isfinite(n) || n < INT32_MIN || n > INT32_MAX)
         throw Error(ErrorKind::vm,
@@ -239,7 +239,12 @@ int number(const Value &v) {
                         std::to_string(INT32_MIN) + " through " + std::to_string(INT32_MAX) + ")");
     return static_cast<int>(n);
 }
-std::uint32_t uint32_number(const Value &v) {
+int number(const Value &v) {
+    if (v.is_int32())
+        return v.as_int32();
+    return number_slow(v);
+}
+[[gnu::noinline, gnu::cold]] std::uint32_t uint32_number_slow(const Value &v) {
     const auto n = value_number(v);
     if (!std::isfinite(n))
         throw Error(ErrorKind::vm,
@@ -252,7 +257,14 @@ std::uint32_t uint32_number(const Value &v) {
                 "integer value out of range: " + value_text(v) + " (expected " +
                     std::to_string(INT32_MIN) + " through " + std::to_string(UINT32_MAX) + ")");
 }
+std::uint32_t uint32_number(const Value &v) {
+    if (v.is_int32())
+        return static_cast<std::uint32_t>(v.as_int32());
+    return uint32_number_slow(v);
+}
 int scope_number(const Value &v) {
+    if (v.is_int32())
+        return v.as_int32();
     const auto n = value_number(v);
     if (!std::isfinite(n) || n < INT32_MIN || n > INT32_MAX)
         return -4;
@@ -317,7 +329,9 @@ struct Object {
     std::vector<EventCode> events;
     std::vector<EventOwner> event_owners;
     std::array<int, 3> step_owners{-1, -1, -1};
+    std::array<int, 3> step_code{-1, -1, -1};
     int draw_owner = -1;
+    int draw_code = -1;
 };
 constexpr int event_draw = 8;
 constexpr int event_draw_normal = 0;
@@ -603,71 +617,20 @@ struct SymbolVarCache {
     }
     [[nodiscard]] Value *find(std::uint32_t symbol, std::uint32_t engine_size,
                               bool check_engine) const noexcept {
-        const auto mask = Capacity - 1;
-        for (std::size_t probe = 0; probe < Capacity; ++probe) {
-            const auto &entry = entries[(home(symbol) + probe) & mask];
-            if (entry.value == nullptr)
-                return nullptr;
-            if (entry.symbol == symbol) {
-                if (check_engine && entry.engine_size != engine_size)
-                    return nullptr;
-                return entry.value;
-            }
-        }
+        const auto &entry = entries[home(symbol)];
+        if (entry.value != nullptr && entry.symbol == symbol &&
+            (!check_engine || entry.engine_size == engine_size))
+            return entry.value;
         return nullptr;
     }
     void insert(std::uint32_t symbol, std::uint32_t engine_size, Value *value) noexcept {
-        const auto mask = Capacity - 1;
-        std::size_t first_empty = Capacity;
-        for (std::size_t probe = 0; probe < Capacity; ++probe) {
-            auto &entry = entries[(home(symbol) + probe) & mask];
-            if (entry.value == nullptr) {
-                if (first_empty == Capacity)
-                    first_empty = (home(symbol) + probe) & mask;
-                break;
-            }
-            if (entry.symbol == symbol) {
-                entry.engine_size = engine_size;
-                entry.value = value;
-                return;
-            }
-        }
-        if (first_empty != Capacity) {
-            entries[first_empty].symbol = symbol;
-            entries[first_empty].engine_size = engine_size;
-            entries[first_empty].value = value;
-        }
+        auto &entry = entries[home(symbol)];
+        entry.symbol = symbol;
+        entry.engine_size = engine_size;
+        entry.value = value;
     }
 };
 struct Instance {
-    struct CachedVars {
-        bool ready = false;
-        std::array<Value *, 12> alarm{};
-        Value *x = nullptr;
-        Value *y = nullptr;
-        Value *xprevious = nullptr;
-        Value *yprevious = nullptr;
-        Value *hspeed = nullptr;
-        Value *vspeed = nullptr;
-        Value *friction = nullptr;
-        Value *gravity = nullptr;
-        Value *gravity_direction = nullptr;
-        Value *speed = nullptr;
-        Value *direction = nullptr;
-        Value *path_index = nullptr;
-        Value *visible = nullptr;
-        Value *layer = nullptr;
-        Value *depth = nullptr;
-        Value *sprite_index = nullptr;
-        Value *mask_index = nullptr;
-        Value *image_index = nullptr;
-        Value *image_speed = nullptr;
-        Value *image_xscale = nullptr;
-        Value *image_yscale = nullptr;
-        Value *image_angle = nullptr;
-        Value *image_blend = nullptr;
-        Value *image_alpha = nullptr;
-    };
     int id = 0, object = 0;
     std::size_t references = 0;
     std::size_t spatial_order = 0;
@@ -683,56 +646,23 @@ struct Instance {
         bool populated = false;
     };
     mutable BBoxCache bbox_cache;
-    Value v_x{0.0}, v_y{0.0}, v_xprevious{0.0}, v_yprevious{0.0};
-    Value v_hspeed{0.0}, v_vspeed{0.0}, v_friction{0.0}, v_gravity{0.0}, v_gravity_direction{270.0};
-    Value v_speed{0.0}, v_direction{0.0}, v_path_index{std::int32_t{-1}};
-    Value v_visible{std::int32_t{1}}, v_layer{std::int32_t{-1}}, v_depth{0.0};
+    Value v_x{std::int32_t{0}}, v_y{std::int32_t{0}}, v_xprevious{std::int32_t{0}}, v_yprevious{std::int32_t{0}};
+    Value v_hspeed{std::int32_t{0}}, v_vspeed{std::int32_t{0}}, v_friction{std::int32_t{0}}, v_gravity{std::int32_t{0}}, v_gravity_direction{std::int32_t{270}};
+    Value v_speed{std::int32_t{0}}, v_direction{std::int32_t{0}}, v_path_index{std::int32_t{-1}};
+    Value v_visible{std::int32_t{1}}, v_layer{std::int32_t{-1}}, v_depth{std::int32_t{0}};
     Value v_sprite_index{std::int32_t{-1}}, v_mask_index{std::int32_t{-1}};
-    Value v_image_index{0.0}, v_image_speed{1.0}, v_image_xscale{1.0}, v_image_yscale{1.0};
-    Value v_image_angle{0.0}, v_image_blend{std::int32_t{16777215}}, v_image_alpha{1.0};
-    Value v_xstart{0.0}, v_ystart{0.0}, v_solid{std::int32_t{0}}, v_persistent{std::int32_t{0}};
+    Value v_image_index{std::int32_t{0}}, v_image_speed{std::int32_t{1}}, v_image_xscale{std::int32_t{1}}, v_image_yscale{std::int32_t{1}};
+    Value v_image_angle{std::int32_t{0}}, v_image_blend{std::int32_t{16777215}}, v_image_alpha{std::int32_t{1}};
+    Value v_xstart{std::int32_t{0}}, v_ystart{std::int32_t{0}}, v_solid{std::int32_t{0}}, v_persistent{std::int32_t{0}};
     Value v_object_index{std::int32_t{0}}, v_id{std::int32_t{0}};
     std::array<Value, 12> v_alarm{
         Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}},
         Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}},
         Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}}};
     VariableStore vars;
-    SymbolVarCache<64> symbol_cache;
-    CachedVars cached_vars;
+    SymbolVarCache<16> symbol_cache;
     std::vector<SpatialCellMembership> spatial_cells;
 
-    CachedVars &ensure_cached_vars() noexcept {
-        if (!cached_vars.ready) {
-            for (std::size_t a = 0; a < 12; ++a)
-                cached_vars.alarm[a] = &v_alarm[a];
-            cached_vars.x = &v_x;
-            cached_vars.y = &v_y;
-            cached_vars.xprevious = &v_xprevious;
-            cached_vars.yprevious = &v_yprevious;
-            cached_vars.hspeed = &v_hspeed;
-            cached_vars.vspeed = &v_vspeed;
-            cached_vars.friction = &v_friction;
-            cached_vars.gravity = &v_gravity;
-            cached_vars.gravity_direction = &v_gravity_direction;
-            cached_vars.speed = &v_speed;
-            cached_vars.direction = &v_direction;
-            cached_vars.path_index = &v_path_index;
-            cached_vars.visible = &v_visible;
-            cached_vars.layer = &v_layer;
-            cached_vars.depth = &v_depth;
-            cached_vars.sprite_index = &v_sprite_index;
-            cached_vars.mask_index = &v_mask_index;
-            cached_vars.image_index = &v_image_index;
-            cached_vars.image_speed = &v_image_speed;
-            cached_vars.image_xscale = &v_image_xscale;
-            cached_vars.image_yscale = &v_image_yscale;
-            cached_vars.image_angle = &v_image_angle;
-            cached_vars.image_blend = &v_image_blend;
-            cached_vars.image_alpha = &v_image_alpha;
-            cached_vars.ready = true;
-        }
-        return cached_vars;
-    }
     Value *builtin_by_id(BuiltinField f) noexcept {
         switch (f) {
         case BuiltinField::x: return &v_x;
@@ -1008,6 +938,7 @@ bool write_gif(const GifCapture &capture, const std::filesystem::path &path) {
 ArrayPtr matrix_value(const Matrix4 &matrix) {
     ArrayPtr result(new ArrayValue);
     result->row_lengths[0] = 16;
+    result->row0_length = 16;
     for (std::size_t i = 0; i < matrix.size(); ++i)
         result->elements[static_cast<std::int32_t>(i)] = matrix[i];
     return result;
@@ -1035,6 +966,19 @@ Matrix4 multiply_matrix(const Matrix4 &first, const Matrix4 &second) {
 }
 } // namespace
 struct GameSession::Impl {
+#if REGML_DSI
+    struct ProfileClock {
+        using rep = std::int64_t;
+        using period = std::ratio<1024, BUS_CLOCK>;
+        using duration = std::chrono::duration<rep, period>;
+        using time_point = std::chrono::time_point<ProfileClock>;
+        static time_point now() noexcept {
+            return time_point(duration(static_cast<rep>(dsi_timer_ticks())));
+        }
+    };
+#else
+    using ProfileClock = std::chrono::steady_clock;
+#endif
     Package package;
     std::optional<GmrtProject> gmrt_project;
     LinkedPackage linked;
@@ -1117,7 +1061,7 @@ struct GameSession::Impl {
     std::vector<std::uint32_t> object_ancestry_stamps;
     std::uint32_t object_ancestry_generation = 0;
     bool object_instance_index_dirty = true;
-    std::unordered_map<std::uint64_t, std::vector<Instance *>> spatial_grid;
+    FlatMap<std::uint64_t, std::vector<Instance *>> spatial_grid;
     std::vector<Instance *> spatial_large_instances, spatial_query_candidates;
     std::uint32_t spatial_query_generation = 0;
     bool spatial_grid_built = false;
@@ -1157,8 +1101,10 @@ struct GameSession::Impl {
     };
     std::unordered_map<int, SavedRoom> saved_rooms;
     VariableStore globals, engine;
-    SymbolVarCache<128> globals_symbol_cache;
-    SymbolVarCache<256> engine_symbol_cache;
+    std::vector<Value *> global_var_ptrs_;
+    std::uint32_t global_var_ptrs_gen_ = 0xFFFFFFFFU;
+    std::vector<Value *> engine_var_ptrs_;
+    std::uint32_t engine_var_ptrs_gen_ = 0xFFFFFFFFU;
     FlatMap<int, StructPtr> static_structs;
     std::unordered_set<int> static_initialized;
     StructPtr ensure_static_struct(int code_id) {
@@ -1578,6 +1524,11 @@ struct GameSession::Impl {
             register_builtin("collision_point", &Impl::builtin_h_collision_point, 5, kBuiltinFast);
             register_builtin("place_meeting", &Impl::builtin_h_place_meeting, 3, kBuiltinFast);
             register_builtin("instance_place", &Impl::builtin_h_place_meeting, 3, kBuiltinFast);
+            register_builtin("event_user", &Impl::builtin_h_event_user, 1, kBuiltinFast);
+            register_builtin("instance_create", &Impl::builtin_h_instance_create, 3, kBuiltinFast);
+            register_builtin("instance_destroy", &Impl::builtin_h_instance_destroy, -1, kBuiltinFast);
+            register_builtin("keyboard_check_direct", &Impl::builtin_h_keyboard_check, 1, kBuiltinFast);
+            register_builtin("keyboard_check_pressed", &Impl::builtin_h_keyboard_check, 1, kBuiltinFast);
 #endif
             return r;
         }();
@@ -1698,14 +1649,16 @@ struct GameSession::Impl {
         std::vector<StrChainSkip> str_chains;
         std::uint16_t local_slot_count = 0;
         bool needs_argument_map = false;
+        bool needs_stack_types = false;
         std::array<std::array<std::uint16_t, 2>, 16> arg_slots{};
         std::array<std::array<std::uint32_t, 2>, 16> arg_symbols{};
     };
 #if REGML_DSI
-    std::array<ProgramExecMeta, 256> program_exec_meta{};
+    std::array<ProgramExecMeta, 64> program_exec_meta{};
 #else
     std::array<ProgramExecMeta, 64> program_exec_meta{};
 #endif
+    std::vector<std::int16_t> code_to_exec_meta_;
     std::size_t exec_meta_seq = 0;
 
     [[nodiscard]] static DataType compute_stack_type(const Instruction &ins) noexcept {
@@ -1751,30 +1704,33 @@ struct GameSession::Impl {
         if (code < 0 || n == 0 || n > 16384) {
             return nullptr;
         }
-        constexpr std::size_t kExecMetaMask = program_exec_meta.size() - 1U;
+        const auto ucode = static_cast<std::size_t>(code);
+        if (ucode >= code_to_exec_meta_.size())
+            code_to_exec_meta_.resize(ucode + 1, -1);
         auto compatible = [n](const ProgramExecMeta &entry, int wanted_code) noexcept {
             return entry.code == wanted_code && entry.instruction_count == n &&
                    entry.stack_types.size() == n;
         };
-        auto &direct = program_exec_meta[static_cast<std::size_t>(code) & kExecMetaMask];
-        if (compatible(direct, code)) {
-            direct.last_used_frame = ++exec_meta_seq;
-            return &direct;
+        const std::int16_t mapped = code_to_exec_meta_[ucode];
+        if (mapped >= 0) {
+            auto &entry = program_exec_meta[static_cast<std::size_t>(mapped)];
+            if (compatible(entry, code)) {
+                entry.last_used_frame = ++exec_meta_seq;
+                return &entry;
+            }
+            code_to_exec_meta_[ucode] = -1;
         }
         std::size_t empty_idx = program_exec_meta.size();
         std::size_t lru_idx = program_exec_meta.size();
         std::size_t oldest_frame = std::numeric_limits<std::size_t>::max();
         for (std::size_t i = 0; i < program_exec_meta.size(); ++i) {
             auto &entry = program_exec_meta[i];
-            if (compatible(entry, code)) {
-                entry.last_used_frame = ++exec_meta_seq;
-                return &entry;
-            }
             if (entry.pins != 0)
                 continue;
             if (entry.code < 0) {
                 if (empty_idx == program_exec_meta.size())
                     empty_idx = i;
+                break;
             } else if (entry.last_used_frame < oldest_frame) {
                 oldest_frame = entry.last_used_frame;
                 lru_idx = i;
@@ -1785,8 +1741,11 @@ struct GameSession::Impl {
         else if (lru_idx == program_exec_meta.size())
             return nullptr;
         auto &meta = program_exec_meta[lru_idx];
+        if (meta.code >= 0 && static_cast<std::size_t>(meta.code) < code_to_exec_meta_.size())
+            code_to_exec_meta_[static_cast<std::size_t>(meta.code)] = -1;
         meta.pins = 0;
         meta.code = code;
+        code_to_exec_meta_[ucode] = static_cast<std::int16_t>(lru_idx);
         meta.instruction_count = n;
         meta.last_used_frame = ++exec_meta_seq;
         meta.stack_types.resize(n);
@@ -1797,6 +1756,7 @@ struct GameSession::Impl {
         meta.str_chains.clear();
         meta.local_slot_count = 0;
         meta.needs_argument_map = false;
+        meta.needs_stack_types = false;
         for (auto &entry : meta.arg_slots)
             entry = {ProgramExecMeta::kNoLocalSlot, ProgramExecMeta::kNoLocalSlot};
         for (auto &entry : meta.arg_symbols)
@@ -1945,6 +1905,9 @@ struct GameSession::Impl {
             const auto &ins = program.instructions[i];
             meta.stack_types[i] = compute_stack_type(ins);
             const auto op = ins.opcode();
+            if (op == Opcode::dup &&
+                (ins.extra() != 0 || ((ins.comparison() & 0x7f) >> 3) != 0 || ins.type1 == DataType::int16))
+                meta.needs_stack_types = true;
             if ((op == Opcode::branch || op == Opcode::branch_true || op == Opcode::branch_false ||
                  op == Opcode::push_env || op == Opcode::pop_env) &&
                 ins.has_branch_target()) {
@@ -2028,11 +1991,25 @@ struct GameSession::Impl {
             if (!is_push_op(ins.opcode()) || ins.type1 == DataType::variable ||
                 ins.type1 == DataType::string)
                 return false;
-            if (ins.immediate_kind != Instruction::ImmediateKind::int32 ||
-                ins.symbol_id != Instruction::no_symbol)
+            if (ins.symbol_id != Instruction::no_symbol)
                 return false;
-            out_imm = ins.immediate_i32();
-            return true;
+            if (ins.immediate_kind == Instruction::ImmediateKind::int32) {
+                out_imm = ins.immediate_i32();
+                return true;
+            }
+            if (ins.immediate_kind == Instruction::ImmediateKind::real64 ||
+                ins.immediate_kind == Instruction::ImmediateKind::real32) {
+                const double d = ins.immediate_real();
+                if (std::isfinite(d) && !(d == 0.0 && std::signbit(d)) &&
+                    d >= -2147483648.0 && d <= 2147483647.0) {
+                    const auto iv = static_cast<std::int32_t>(d);
+                    if (static_cast<double>(iv) == d) {
+                        out_imm = iv;
+                        return true;
+                    }
+                }
+            }
+            return false;
         };
         auto span_clear = [&](std::size_t start, std::size_t len) noexcept {
             for (std::size_t k = 1; k < len; ++k)
@@ -2205,6 +2182,13 @@ struct GameSession::Impl {
         }
         return &meta;
     }
+    struct OtherEventCacheEntry {
+        int obj = -1;
+        int subtype = -1;
+        int owner = -1;
+        int code = -2;
+    };
+    std::array<OtherEventCacheEntry, 32> other_event_cache_{};
     int hottest_draw_code = -1;
     double hottest_draw_ms = 0;
     std::size_t hottest_draw_insns = 0;
@@ -2446,11 +2430,13 @@ struct GameSession::Impl {
             load_world();
             load_shaders();
             load_animation_curves();
+            if (!load_chunks.empty())
             std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
             return true;
         });
         ArrayPtr object_depths(new ArrayValue);
         object_depths->row_lengths[0] = static_cast<std::int32_t>(objects.size());
+        object_depths->row0_length = static_cast<std::int32_t>(objects.size());
         for (std::size_t i = 0; i < objects.size(); ++i)
             object_depths->elements[static_cast<int>(i)] = objects[i].depth;
         globals["__objectID2Depth"] = object_depths;
@@ -3095,9 +3081,21 @@ struct GameSession::Impl {
                                 return left.key == right.key;
                             }),
                 object.event_owners.end());
-            for (int step = 0; step < 3; ++step)
-                object.step_owners[static_cast<std::size_t>(step)] = find_event_owner(object, {3, step});
+            auto cache_single_code = [&](int owner_idx, int type, int subtype) -> int {
+                if (owner_idx < 0)
+                    return -1;
+                const auto *ev = find_event(objects[static_cast<std::size_t>(owner_idx)], {type, subtype});
+                if (!ev || ev->code.empty())
+                    return -1;
+                return ev->code.size() == 1 ? ev->code[0] : -2;
+            };
+            for (int step = 0; step < 3; ++step) {
+                const int ow = find_event_owner(object, {3, step});
+                object.step_owners[static_cast<std::size_t>(step)] = ow;
+                object.step_code[static_cast<std::size_t>(step)] = cache_single_code(ow, 3, step);
+            }
             object.draw_owner = find_event_owner(object, {8, 0});
+            object.draw_code = cache_single_code(object.draw_owner, 8, 0);
         }
         rooms.resize(project.rooms().size());
         for (std::size_t i = 0; i < project.rooms().size(); ++i) {
@@ -3318,9 +3316,21 @@ struct GameSession::Impl {
                                 return left.key == right.key;
                             }),
                 object.event_owners.end());
-            for (int step = 0; step < 3; ++step)
-                object.step_owners[static_cast<std::size_t>(step)] = find_event_owner(object, {3, step});
+            auto cache_single_code = [&](int owner_idx, int type, int subtype) -> int {
+                if (owner_idx < 0)
+                    return -1;
+                const auto *ev = find_event(objects[static_cast<std::size_t>(owner_idx)], {type, subtype});
+                if (!ev || ev->code.empty())
+                    return -1;
+                return ev->code.size() == 1 ? ev->code[0] : -2;
+            };
+            for (int step = 0; step < 3; ++step) {
+                const int ow = find_event_owner(object, {3, step});
+                object.step_owners[static_cast<std::size_t>(step)] = ow;
+                object.step_code[static_cast<std::size_t>(step)] = cache_single_code(ow, 3, step);
+            }
             object.draw_owner = find_event_owner(object, {8, 0});
+            object.draw_code = cache_single_code(object.draw_owner, 8, 0);
         }
 #if REGML_DSI
         std::printf("world: OBJT=%zu, reading ROOM headers...\n", objects.size());
@@ -3384,7 +3394,8 @@ struct GameSession::Impl {
             order.push_back(id);
         }
         // world data is already in structs, so drop the old chunks and save some Wii RAM
-        std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
+        if (!load_chunks.empty())
+            std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
     }
     void load_room_payload(Room &room) {
         if (room.payload_loaded)
@@ -3648,12 +3659,14 @@ struct GameSession::Impl {
         inst->id = p.id;
         inst->object = p.object;
         inst->vars.reserve(8);
-        inst->v_x = p.x;
-        inst->v_y = p.y;
-        inst->v_xprevious = p.x;
-        inst->v_yprevious = p.y;
-        inst->v_xstart = p.x;
-        inst->v_ystart = p.y;
+        const Value nx = narrow_real_to_value(p.x);
+        const Value ny = narrow_real_to_value(p.y);
+        inst->v_x = nx;
+        inst->v_y = ny;
+        inst->v_xprevious = nx;
+        inst->v_yprevious = ny;
+        inst->v_xstart = nx;
+        inst->v_ystart = ny;
         inst->v_id = std::int32_t{p.id};
         inst->v_object_index = std::int32_t{p.object};
         inst->v_layer = std::int32_t{p.layer};
@@ -3663,23 +3676,26 @@ struct GameSession::Impl {
         inst->v_persistent = std::int32_t{obj.persistent};
         inst->v_solid = std::int32_t{obj.solid};
         inst->v_depth = initial_depth;
-        inst->v_image_index = p.image_index;
-        inst->v_image_speed = p.image_speed;
-        inst->v_image_xscale = p.sx;
-        inst->v_image_yscale = p.sy;
-        inst->v_image_angle = p.rotation;
-        inst->v_image_alpha = static_cast<double>((p.color >> 24) & 0xff) / 255.0;
+        inst->v_image_index = narrow_real_to_value(p.image_index);
+        inst->v_image_speed = narrow_real_to_value(p.image_speed);
+        inst->v_image_xscale = narrow_real_to_value(p.sx);
+        inst->v_image_yscale = narrow_real_to_value(p.sy);
+        inst->v_image_angle = narrow_real_to_value(p.rotation);
+        const auto alpha_byte = (p.color >> 24) & 0xffU;
+        inst->v_image_alpha = (alpha_byte == 255U) ? Value{std::int32_t{1}}
+                            : (alpha_byte == 0U) ? Value{std::int32_t{0}}
+                            : Value{static_cast<double>(alpha_byte) / 255.0};
         inst->v_image_blend = static_cast<std::int32_t>(p.color & 0xffffffU);
-        inst->v_hspeed = 0.0;
-        inst->v_vspeed = 0.0;
-        inst->v_speed = 0.0;
-        inst->v_direction = 0.0;
-        inst->v_friction = 0.0;
-        inst->v_gravity = 0.0;
-        inst->v_gravity_direction = 270.0;
+        inst->v_hspeed = std::int32_t{0};
+        inst->v_vspeed = std::int32_t{0};
+        inst->v_speed = std::int32_t{0};
+        inst->v_direction = std::int32_t{0};
+        inst->v_friction = std::int32_t{0};
+        inst->v_gravity = std::int32_t{0};
+        inst->v_gravity_direction = std::int32_t{270};
         inst->v_path_index = std::int32_t{-1};
-        inst->vars["path_position"] = 0.0;
-        inst->vars["path_speed"] = 0.0;
+        inst->vars["path_position"] = std::int32_t{0};
+        inst->vars["path_speed"] = std::int32_t{0};
         instances.push_back(inst);
         inst->spatial_order = instances.size() - 1;
         register_instance_store(inst);
@@ -3778,14 +3794,14 @@ struct GameSession::Impl {
         return out;
     }
     Bounds bounds(const Instance &i, double x, double y, bool full_sprite = false, int resolved_sprite = -2) const {
-        int id = full_sprite ? -1 : (resolved_sprite != -2 ? resolved_sprite : number(i.cached_or(i.cached_vars.mask_index, "mask_index")));
+        int id = full_sprite ? -1 : (resolved_sprite != -2 ? resolved_sprite : number(i.v_mask_index));
         if (id < 0)
-            id = number(i.cached_or(i.cached_vars.sprite_index, "sprite_index"));
+            id = number(i.v_sprite_index);
         if (id < 0)
             return {x, x, y, y, false};
-        const double sx = value_number(i.cached_or(i.cached_vars.image_xscale, "image_xscale")),
-                     sy = value_number(i.cached_or(i.cached_vars.image_yscale, "image_yscale"));
-        const double raw_angle = value_number(i.cached_or(i.cached_vars.image_angle, "image_angle"));
+        const double sx = value_number(i.v_image_xscale),
+                     sy = value_number(i.v_image_yscale);
+        const double raw_angle = value_number(i.v_image_angle);
         if (!full_sprite && i.bbox_cache.populated && i.bbox_cache.sprite_id == id &&
             i.bbox_cache.x == x && i.bbox_cache.y == y &&
             i.bbox_cache.xscale == sx && i.bbox_cache.yscale == sy && i.bbox_cache.angle == raw_angle) {
@@ -3794,12 +3810,12 @@ struct GameSession::Impl {
         return bounds_cold(i, id, x, y, sx, sy, raw_angle, full_sprite);
     }
     Bounds bounds(const Instance &i, int resolved_sprite = -2) const {
-        return bounds(i, value_number(i.cached_or(i.cached_vars.x, "x")),
-                      value_number(i.cached_or(i.cached_vars.y, "y")), false, resolved_sprite);
+        return bounds(i, value_number(i.v_x),
+                      value_number(i.v_y), false, resolved_sprite);
     }
     int collision_sprite(const Instance &i) const {
-        const int mask = number(i.cached_or(i.cached_vars.mask_index, "mask_index"));
-        return mask >= 0 ? mask : number(i.cached_or(i.cached_vars.sprite_index, "sprite_index"));
+        const int mask = number(i.v_mask_index);
+        return mask >= 0 ? mask : number(i.v_sprite_index);
     }
     struct CollisionMask {
         const GameAssets::Sprite *sprite = nullptr;
@@ -3813,11 +3829,11 @@ struct GameSession::Impl {
         if (id < 0)
             return mask;
         const auto &sprite = assets.sprite(id);
-        const double sx = value_number(i.cached_or(i.cached_vars.image_xscale, "image_xscale")),
-                     sy = value_number(i.cached_or(i.cached_vars.image_yscale, "image_yscale"));
+        const double sx = value_number(i.v_image_xscale),
+                     sy = value_number(i.v_image_yscale);
         if (sx == 0 || sy == 0)
             return mask;
-        const double raw_angle = value_number(i.cached_or(i.cached_vars.image_angle, "image_angle"));
+        const double raw_angle = value_number(i.v_image_angle);
         mask.sprite = &sprite;
         mask.x = x;
         mask.y = y;
@@ -3832,7 +3848,7 @@ struct GameSession::Impl {
             fast_sincos_deg(raw_angle, mask.c, mask.sn);
         }
         if (sprite.precise && sprite.mask_count != 0) {
-            const double frame = value_number(i.cached_or(i.cached_vars.image_index, "image_index"));
+            const double frame = value_number(i.v_image_index);
             const auto count = static_cast<double>(sprite.mask_count);
             const auto index =
                 static_cast<std::size_t>(fast_wrap(std::floor(frame), count));
@@ -3866,8 +3882,8 @@ struct GameSession::Impl {
             return false;
         if (!assets.sprite(collision_sprite(a)).precise && !assets.sprite(collision_sprite(b)).precise)
             return true;
-        const double bx = value_number(b.cached_or(b.cached_vars.x, "x")),
-                     by = value_number(b.cached_or(b.cached_vars.y, "y"));
+        const double bx = value_number(b.v_x),
+                     by = value_number(b.v_y);
         const auto first_mask = collision_mask(a, x, y), second_mask = collision_mask(b, bx, by);
         const int left = static_cast<int>(std::floor(std::max(first.left, second.left))),
                   right = static_cast<int>(std::ceil(std::min(first.right, second.right))),
@@ -4058,24 +4074,14 @@ struct GameSession::Impl {
         return name == "x" || name == "y" || name == "sprite_index" || name == "mask_index" ||
                name == "image_xscale" || name == "image_yscale" || name == "image_angle";
     }
-    [[nodiscard]] Value *lookup_or_create_store_var(std::uint32_t symbol_id,
-                                                   VariableStore *store,
-                                                   Instance *inst,
-                                                   bool create,
-                                                   bool check_engine) {
-        const auto cache_tag = store->generation() ^ (check_engine ? (engine.generation() * 0x9e3779b1U) : 0U);
-        SymbolVarCache<64> *inst_cache = inst ? &inst->symbol_cache : nullptr;
-        SymbolVarCache<128> *global_cache =
-            (!inst && store == &globals) ? &globals_symbol_cache : nullptr;
-        if (inst_cache) {
-            if (Value *cached = inst_cache->find(symbol_id, cache_tag, true))
-                return cached;
-        } else if (global_cache) {
-            if (Value *cached = global_cache->find(symbol_id, cache_tag, true))
-                return cached;
-        }
+    [[gnu::noinline]] Value *lookup_or_create_store_var_slow(std::uint32_t symbol_id,
+                                                             VariableStore *store,
+                                                             Instance *inst,
+                                                             bool create,
+                                                             bool check_engine) {
         if (symbol_id >= linked.variables.size())
             return nullptr;
+        const bool is_global = (!inst && store == &globals);
         const auto name = linked.variables[symbol_id].name;
         Value *value = nullptr;
         const auto it = store->find(name);
@@ -4085,18 +4091,41 @@ struct GameSession::Impl {
             value = &store->try_emplace(name).first->second;
         }
         if (value) {
-            const auto new_tag = store->generation() ^ (check_engine ? (engine.generation() * 0x9e3779b1U) : 0U);
-            if (inst_cache)
-                inst_cache->insert(symbol_id, new_tag, value);
-            else if (global_cache)
-                global_cache->insert(symbol_id, new_tag, value);
+            if (is_global) {
+                const auto ggen = globals.generation();
+                if (global_var_ptrs_gen_ != ggen || global_var_ptrs_.size() != linked.variables.size()) {
+                    global_var_ptrs_.assign(linked.variables.size(), nullptr);
+                    global_var_ptrs_gen_ = ggen;
+                }
+                global_var_ptrs_[symbol_id] = value;
+            } else if (inst) {
+                const auto new_tag = store->generation() ^ (check_engine ? (engine.generation() * 0x9e3779b1U) : 0U);
+                inst->symbol_cache.insert(symbol_id, new_tag, value);
+            }
         }
         return value;
     }
-    [[nodiscard]] Value *lookup_engine_var(std::uint32_t symbol_id, bool create) {
-        const auto engine_gen = engine.generation();
-        if (Value *cached = engine_symbol_cache.find(symbol_id, engine_gen, true))
-            return cached;
+#if REGML_DSI
+    [[gnu::section(".itcm"), gnu::noinline, gnu::target("arm")]]
+#endif
+    [[nodiscard]] Value *lookup_or_create_store_var(std::uint32_t symbol_id,
+                                                   VariableStore *store,
+                                                   Instance *inst,
+                                                   bool create,
+                                                   bool check_engine) {
+        if (!inst && store == &globals) {
+            if (global_var_ptrs_gen_ == globals.generation() && symbol_id < global_var_ptrs_.size()) {
+                if (Value *cached = global_var_ptrs_[symbol_id])
+                    return cached;
+            }
+        } else if (inst) {
+            const auto cache_tag = store->generation() ^ (check_engine ? (engine.generation() * 0x9e3779b1U) : 0U);
+            if (Value *cached = inst->symbol_cache.find(symbol_id, cache_tag, true))
+                return cached;
+        }
+        return lookup_or_create_store_var_slow(symbol_id, store, inst, create, check_engine);
+    }
+    [[gnu::noinline]] Value *lookup_engine_var_slow(std::uint32_t symbol_id, bool create) {
         if (symbol_id >= linked.variables.size())
             return nullptr;
         const auto name = linked.variables[symbol_id].name;
@@ -4107,26 +4136,38 @@ struct GameSession::Impl {
         } else if (create) {
             value = &engine.emplace(name, Value{}).first->second;
         }
-        if (value)
-            engine_symbol_cache.insert(symbol_id, engine.generation(), value);
+        if (value) {
+            const auto new_egen = engine.generation();
+            if (engine_var_ptrs_gen_ != new_egen || engine_var_ptrs_.size() != linked.variables.size()) {
+                engine_var_ptrs_.assign(linked.variables.size(), nullptr);
+                engine_var_ptrs_gen_ = new_egen;
+            }
+            engine_var_ptrs_[symbol_id] = value;
+        }
         return value;
     }
-    void note_instance_geometry_write_inst(Instance *inst, std::string_view name) {
+#if REGML_DSI
+    [[gnu::section(".itcm"), gnu::noinline, gnu::target("arm")]]
+#endif
+    [[nodiscard]] Value *lookup_engine_var(std::uint32_t symbol_id, bool create) {
+        if (engine_var_ptrs_gen_ == engine.generation() && symbol_id < engine_var_ptrs_.size()) {
+            if (Value *cached = engine_var_ptrs_[symbol_id])
+                return cached;
+        }
+        return lookup_engine_var_slow(symbol_id, create);
+    }
+    void note_instance_geometry_write_inst(Instance *, std::string_view name) {
         if (spatial_geometry_variable(name)) {
             note_collision_geometry_change();
-            if (spatial_grid_built && inst)
-                update_spatial_instance(*inst);
+            spatial_grid_built = false;
         } else if (name == "image_index") {
             note_collision_geometry_change();
         }
     }
-    void note_instance_geometry_write(const VariableStore *store, std::string_view name) {
+    void note_instance_geometry_write(const VariableStore *, std::string_view name) {
         if (spatial_geometry_variable(name)) {
             note_collision_geometry_change();
-            if (spatial_grid_built) {
-                if (const auto found = instance_store_owners.find(store); found != instance_store_owners.end())
-                    update_spatial_instance(*found->second);
-            }
+            spatial_grid_built = false;
         } else if (name == "image_index") {
             note_collision_geometry_change();
         }
@@ -4145,7 +4186,6 @@ struct GameSession::Impl {
             if (!instance->alive || instance->object < 0 ||
                 static_cast<std::size_t>(instance->object) >= objects.size())
                 continue;
-            instance->ensure_cached_vars();
             ++collision_target_instance_count;
             const auto box = bounds(*instance);
             if (!box.valid)
@@ -4509,19 +4549,19 @@ struct GameSession::Impl {
         }
         return remember({});
     }
-    void event(InstancePtr inst, int type, int subtype, int object = -1, InstancePtr other = {}) {
+    void event(const InstancePtr &inst, int type, int subtype, int object = -1, const InstancePtr &other = {}) {
         const bool profile_draw_event = profile_tick_timing && type == 8;
         const auto draw_event_start =
-            profile_draw_event ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            profile_draw_event ? ProfileClock::now() : ProfileClock::time_point{};
         struct DrawEventProfileGuard {
             double &total;
             std::size_t &depth;
             bool enabled;
-            std::chrono::steady_clock::time_point start;
+            ProfileClock::time_point start;
             DrawEventProfileGuard(double &total_value,
                                   std::size_t &depth_value,
                                   bool is_enabled,
-                                  std::chrono::steady_clock::time_point start_value)
+                                  ProfileClock::time_point start_value)
                 : total(total_value), depth(depth_value), enabled(is_enabled), start(start_value) {
                 if (enabled)
                     ++depth;
@@ -4530,31 +4570,62 @@ struct GameSession::Impl {
                 if (enabled) {
                     --depth;
                     total +=
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                        std::chrono::duration<double, std::milli>(ProfileClock::now() - start)
                             .count();
                 }
             }
         } draw_event_profile_guard{last_draw_event_ms, draw_event_depth, profile_draw_event,
                                    draw_event_start};
-        if (!inst->alive || inst->deactivated)
+        if (!inst || !inst->alive || inst->deactivated)
             return;
         // In ordinary event execution, GML's `other` resolves to the current
         // scope. Collision and nested-scope events pass their explicit target.
-        if (!other)
-            other = inst;
+        const InstancePtr &effective_other = other ? other : inst;
         const int start = object < 0 ? inst->object : object;
         if (start < 0 || static_cast<std::size_t>(start) >= objects.size())
             return;
         const auto &definition = objects[static_cast<std::size_t>(start)];
         int owner = -1;
-        if (type == 3 && subtype >= 0 && subtype < 3)
+        int fast_code = -2;
+        if (type == 3 && subtype >= 0 && subtype < 3) {
             owner = definition.step_owners[static_cast<std::size_t>(subtype)];
-        else if (type == 8 && subtype == 0)
+            fast_code = definition.step_code[static_cast<std::size_t>(subtype)];
+        } else if (type == 8 && subtype == 0) {
             owner = definition.draw_owner;
-        else
+            fast_code = definition.draw_code;
+        } else if (type == 7 && subtype >= 0 && subtype < 64) {
+            const std::size_t slot = (static_cast<std::size_t>(start) * 31u + static_cast<std::size_t>(subtype)) & 31u;
+            auto &entry = other_event_cache_[slot];
+            if (entry.obj == start && entry.subtype == subtype) {
+                owner = entry.owner;
+                fast_code = entry.code;
+            } else {
+                owner = find_event_owner(definition, {type, subtype});
+                int resolved_code = -2;
+                if (owner >= 0) {
+                    if (const auto *ec = find_event(objects[static_cast<std::size_t>(owner)], {type, subtype});
+                        ec && ec->code.size() == 1)
+                        resolved_code = ec->code[0];
+                }
+                entry = OtherEventCacheEntry{start, subtype, owner, resolved_code};
+                fast_code = resolved_code;
+            }
+        } else {
             owner = find_event_owner(definition, {type, subtype});
+        }
         if (owner < 0)
             return;
+#if !REGML_WIIU
+        if (fast_code >= 0) {
+            event_stack.push_back({type, subtype, owner});
+            struct Guard {
+                std::vector<EventFrame> &frames;
+                ~Guard() { frames.pop_back(); }
+            } guard{event_stack};
+            execute(fast_code, inst, {}, effective_other);
+            return;
+        }
+#endif
         const auto *event_code = find_event(objects[static_cast<std::size_t>(owner)], {type, subtype});
         if (!event_code)
             throw Error(ErrorKind::vm, "event owner has no matching event code");
@@ -4571,7 +4642,7 @@ struct GameSession::Impl {
             ~Guard() { frames.pop_back(); }
         } guard{event_stack};
         for (const auto entry : event_code->code)
-            execute(entry, inst, {}, other);
+            execute(entry, inst, {}, effective_other);
     }
     void dispatch_video_async_event(std::string_view event_type) {
         const int map_id = next_ds++;
@@ -4712,7 +4783,7 @@ struct GameSession::Impl {
             throw Error(ErrorKind::vm, "room ID out of range");
         if (depth == 0) {
 #if REGML_DSI
-            if (linked.lazy_programs && linked.decoded_program_bytes > 4 * 1024 * 1024)
+            if (linked.lazy_programs && linked.decoded_program_bytes > 1024 * 1024)
                 linked.release_programs();
 #else
             linked.release_programs();
@@ -4765,7 +4836,8 @@ struct GameSession::Impl {
 #endif
         load_room_payload(rooms[static_cast<std::size_t>(id)]);
         wiiu_load_trace("room-payload.end");
-        std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
+        if (!load_chunks.empty())
+            std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
 #endif
         current_room = id;
         pending_room = -1;
@@ -4819,23 +4891,39 @@ struct GameSession::Impl {
             wiiu_load_trace("room-events.begin");
             for (std::size_t i = 0; i < placed_instances.size(); ++i) {
                 const auto &p = room.instances[i];
+#if REGML_WIIU
                 const auto instance_stage =
                     std::string("instance=") + std::to_string(i) + " object=" + std::to_string(p.object);
                 wiiu_load_trace(instance_stage + " event14.begin");
+#endif
                 event(placed_instances[i], 14, 0);
+#if REGML_WIIU
                 wiiu_load_trace(instance_stage + " event14.end");
+#endif
                 if (p.precreate >= 0) {
+#if REGML_WIIU
                     wiiu_load_trace(instance_stage + " precreate=" + std::to_string(p.precreate));
+#endif
                     execute(p.precreate, placed_instances[i], {});
+#if REGML_WIIU
                     wiiu_load_trace(instance_stage + " precreate.end");
+#endif
                 }
+#if REGML_WIIU
                 wiiu_load_trace(instance_stage + " create-event.begin");
+#endif
                 event(placed_instances[i], 0, 0);
+#if REGML_WIIU
                 wiiu_load_trace(instance_stage + " create-event.end");
+#endif
                 if (p.create >= 0) {
+#if REGML_WIIU
                     wiiu_load_trace(instance_stage + " create=" + std::to_string(p.create));
+#endif
                     execute(p.create, placed_instances[i], {});
+#if REGML_WIIU
                     wiiu_load_trace(instance_stage + " create.end");
+#endif
                 }
             }
             if (room.create >= 0 && !placed_instances.empty())
@@ -4871,6 +4959,30 @@ struct GameSession::Impl {
             return vc.value;
         return nullptr;
     }
+    [[gnu::noinline, gnu::cold]] [[noreturn]] static void throw_event_budget_exhausted(std::uint32_t offset) {
+        throw Error(ErrorKind::vm, "event instruction budget exhausted", offset);
+    }
+    [[gnu::noinline]] static Value concat_strings_slow(std::string_view a, std::string_view b) {
+        std::string result;
+        result.reserve(a.size() + b.size());
+        result.append(a).append(b);
+        return Value{std::move(result)};
+    }
+    [[gnu::always_inline]] static void inline_i32_mul(std::int32_t a, std::int32_t b, Value &out) noexcept {
+        std::int32_t r = 0;
+        if (!__builtin_mul_overflow(a, b, &r)) [[likely]]
+            out = Value::from_raw_bits(Value::kNanBoxPrefix | Value::kTagImm | Value::kImmInt32Subtag | static_cast<std::uint32_t>(r));
+        else
+            out = Value(static_cast<double>(a) * static_cast<double>(b));
+    }
+    [[gnu::always_inline]] static void inline_i32_addsub(bool is_sub, std::int32_t a, std::int32_t b, Value &out) noexcept {
+        std::int32_t r = 0;
+        const bool ov = is_sub ? __builtin_sub_overflow(a, b, &r) : __builtin_add_overflow(a, b, &r);
+        if (!ov) [[likely]]
+            out = Value::from_raw_bits(Value::kNanBoxPrefix | Value::kTagImm | Value::kImmInt32Subtag | static_cast<std::uint32_t>(r));
+        else
+            out = Value(is_sub ? (static_cast<double>(a) - static_cast<double>(b)) : (static_cast<double>(a) + static_cast<double>(b)));
+    }
 #if REGML_DSI
     [[gnu::section(".itcm"), gnu::noinline, gnu::target("arm")]]
 #endif
@@ -4882,11 +4994,14 @@ struct GameSession::Impl {
                            InstancePtr &other,
                            StructPtr &struct_self,
                            std::size_t &pc,
-                           std::size_t &instruction_index,
+                           std::size_t &instruction_index_out,
                            DataType &current_stack_type,
-                           std::size_t &executed_in_code,
+                           std::size_t &executed_in_code_out,
                            Value &out_result) {
         (void)code;
+        std::size_t instruction_index = instruction_index_out;
+        std::size_t executed_in_code = executed_in_code_out;
+        std::size_t local_eb = event_budget;
         auto &stack = scratch.stack;
         auto &stack_types = scratch.stack_types;
         auto &locals = scratch.locals;
@@ -5152,7 +5267,8 @@ struct GameSession::Impl {
                 scratch.local_slot_used = static_cast<std::size_t>(slot) + 1;
         };
 
-        auto bail = [&](int bail_line = __builtin_LINE()) noexcept {
+        const bool track_types = exec_meta.needs_stack_types;
+        auto bail = [&](int bail_line = __builtin_LINE()) {
             (void)bail_line;
             if (instruction_index < n_ins) {
                 pc = ins_arr[instruction_index].offset;
@@ -5161,13 +5277,17 @@ struct GameSession::Impl {
             } else {
                 pc = program.byte_length;
             }
+            if (!track_types) stack_types.assign(stack.size(), DataType::variable);
+            instruction_index_out = instruction_index;
+            executed_in_code_out = executed_in_code;
+            event_budget = local_eb;
             return false;
         };
 
         auto pop_value = [&]() noexcept -> Value {
             Value value = std::move(stack.back());
             stack.pop_back();
-            stack_types.pop_back();
+            if (track_types) stack_types.pop_back();
             return value;
         };
 
@@ -5182,7 +5302,7 @@ struct GameSession::Impl {
                         slot_mark_present(sup.dst_slot);
                         instruction_index += 2;
                         executed_in_code += 2;
-                        event_budget += 2;
+                        local_eb += 2;
                         continue;
                     }
                     if (sup.kind == SK::push_local_pop_local) {
@@ -5191,7 +5311,7 @@ struct GameSession::Impl {
                         slot_mark_present(sup.dst_slot);
                         instruction_index += 2;
                         executed_in_code += 2;
-                        event_budget += 2;
+                        local_eb += 2;
                         continue;
                     }
                     if (sup.kind == SK::push_local_push_i32_addsub_pop) {
@@ -5199,13 +5319,13 @@ struct GameSession::Impl {
                         if (!present || local_slots[sup.src_slot].is_int32()) {
                             const std::int32_t ia = present ? local_slots[sup.src_slot].as_int32() : 0;
                             Value res;
-                            const Opcode aop = (sup.aux == 1) ? Opcode::sub : Opcode::add;
-                            if (fast_i32_arith(aop, ia, sup.imm, res)) {
+                            inline_i32_addsub(sup.aux == 1, ia, sup.imm, res);
+                            {
                                 local_slots[sup.dst_slot] = res;
                                 slot_mark_present(sup.dst_slot);
                                 instruction_index += 4;
                                 executed_in_code += 4;
-                                event_budget += 4;
+                                local_eb += 4;
                                 continue;
                             }
                         }
@@ -5219,14 +5339,14 @@ struct GameSession::Impl {
                                                   c == 4 ? ia != ib : c == 5 ? ia >= ib : ia > ib);
                             const bool take = (sup.aux & 0x80U) ? cmp_res : !cmp_res;
                             executed_in_code += 4;
-                            event_budget += 4;
+                            local_eb += 4;
                             if (take && sup.target >= n_ins) {
                                 out_result = std::monostate{};
-                                return true;
+                                { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
                             }
-                            if (take && sup.target <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                            if (take && sup.target <= instruction_index && local_eb > 20'000'000) [[unlikely]] {
                                 pc = ins_arr[instruction_index].offset;
-                                throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                                { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; throw_event_budget_exhausted(program.origin + pc); }
                             }
                             instruction_index = take ? sup.target : (instruction_index + 4);
                             continue;
@@ -5237,18 +5357,18 @@ struct GameSession::Impl {
                         else
                             stack.emplace_back(std::int32_t{0});
                         stack.emplace_back(sup.imm);
-                        stack_types.push_back(DataType::variable);
-                        stack_types.push_back(static_cast<DataType>(sup.aux));
+                        if (track_types) stack_types.push_back(DataType::variable);
+                        if (track_types) stack_types.push_back(static_cast<DataType>(sup.aux));
                         instruction_index += 2;
                         executed_in_code += 2;
-                        event_budget += 2;
+                        local_eb += 2;
                         continue;
                     } else if (sup.kind == SK::push_i32_pop_var) {
                         if (fast_write_scoped(sup.dst_slot, (sup.aux & 1U) ? -5 : -1,
                                               vm_arr[sup.dst_slot], Value{sup.imm})) {
                             instruction_index += 2;
                             executed_in_code += 2;
-                            event_budget += 2;
+                            local_eb += 2;
                             continue;
                         }
                     } else if (sup.kind == SK::push_var_pop_var) {
@@ -5259,7 +5379,7 @@ struct GameSession::Impl {
                                               vm_arr[sup.dst_slot], v)) {
                             instruction_index += 2;
                             executed_in_code += 2;
-                            event_budget += 2;
+                            local_eb += 2;
                             continue;
                         }
                     } else if (sup.kind == SK::push_var_push_i32_addsub_pop) {
@@ -5267,13 +5387,12 @@ struct GameSession::Impl {
                         if (fast_read_scoped(sup.src_slot, (sup.aux & 2U) ? -5 : -1,
                                              vm_arr[sup.src_slot], lhs) && lhs.is_int32()) {
                             Value res;
-                            if (fast_i32_arith((sup.aux & 1U) ? Opcode::sub : Opcode::add,
-                                               lhs.as_int32(), sup.imm, res) &&
-                                fast_write_scoped(sup.dst_slot, (sup.aux & 4U) ? -5 : -1,
+                            inline_i32_addsub((sup.aux & 1U) != 0, lhs.as_int32(), sup.imm, res);
+                            if (fast_write_scoped(sup.dst_slot, (sup.aux & 4U) ? -5 : -1,
                                                   vm_arr[sup.dst_slot], res)) {
                                 instruction_index += 4;
                                 executed_in_code += 4;
-                                event_budget += 4;
+                                local_eb += 4;
                                 continue;
                             }
                         }
@@ -5288,14 +5407,14 @@ struct GameSession::Impl {
                                                   c == 4 ? ia != ib : c == 5 ? ia >= ib : ia > ib);
                             const bool take = (sup.aux & 0x80U) ? cmp_res : !cmp_res;
                             executed_in_code += 4;
-                            event_budget += 4;
+                            local_eb += 4;
                             if (take && sup.target >= n_ins) {
                                 out_result = std::monostate{};
-                                return true;
+                                { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
                             }
-                            if (take && sup.target <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                            if (take && sup.target <= instruction_index && local_eb > 20'000'000) [[unlikely]] {
                                 pc = ins_arr[instruction_index].offset;
-                                throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                                { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; throw_event_budget_exhausted(program.origin + pc); }
                             }
                             instruction_index = take ? sup.target : (instruction_index + 4);
                             continue;
@@ -5316,10 +5435,10 @@ struct GameSession::Impl {
                                     const std::uint64_t word = (ch < 64U) ? chain.mask_lo : chain.mask_hi;
                                     if (((word >> (ch & 63U)) & std::uint64_t{1}) == 0U) {
                                         executed_in_code += chain.insns_skipped;
-                                        event_budget += chain.insns_skipped;
+                                        local_eb += chain.insns_skipped;
                                         if (chain.skip_target >= n_ins) {
                                             out_result = std::monostate{};
-                                            return true;
+                                            { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
                                         }
                                         instruction_index = chain.skip_target;
                                         continue;
@@ -5329,14 +5448,14 @@ struct GameSession::Impl {
                                 const bool cmp_res = (c == 3) ? eq : !eq;
                                 const bool take = (sup.aux & 0x80U) ? cmp_res : !cmp_res;
                                 executed_in_code += 4;
-                                event_budget += 4;
+                                local_eb += 4;
                                 if (take && sup.target >= n_ins) {
                                     out_result = std::monostate{};
-                                    return true;
+                                    { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
                                 }
-                                if (take && sup.target <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                                if (take && sup.target <= instruction_index && local_eb > 20'000'000) [[unlikely]] {
                                     pc = ins_arr[instruction_index].offset;
-                                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                                    { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; throw_event_budget_exhausted(program.origin + pc); }
                                 }
                                 instruction_index = take ? sup.target : (instruction_index + 4);
                                 continue;
@@ -5360,14 +5479,14 @@ struct GameSession::Impl {
                                 }
                                 const bool take = (sup.aux & 0x80U) ? cmp_res : !cmp_res;
                                 executed_in_code += 4;
-                                event_budget += 4;
+                                local_eb += 4;
                                 if (take && sup.target >= n_ins) {
                                     out_result = std::monostate{};
-                                    return true;
+                                    { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
                                 }
-                                if (take && sup.target <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                                if (take && sup.target <= instruction_index && local_eb > 20'000'000) [[unlikely]] {
                                     pc = ins_arr[instruction_index].offset;
-                                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                                    { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; throw_event_budget_exhausted(program.origin + pc); }
                                 }
                                 instruction_index = take ? sup.target : (instruction_index + 4);
                                 continue;
@@ -5405,12 +5524,12 @@ struct GameSession::Impl {
                                 return bail();
                             stack[sz - 2] = ai->v_alarm[index];
                             stack.pop_back();
-                            stack_types.pop_back();
-                            stack_types.back() = DataType::variable;
+                            if (track_types) stack_types.pop_back();
+                            if (track_types) stack_types.back() = DataType::variable;
                             current_stack_type = DataType::variable;
                             ++instruction_index;
                             ++executed_in_code;
-                            ++event_budget;
+                            ++local_eb;
                             continue;
                         }
                         if (vm.read_side_effect() || (vm.is_argument() && !argument_array_ok) ||
@@ -5425,12 +5544,12 @@ struct GameSession::Impl {
                                 auto &dst = stack[sz - 2];
                                 dst = *flat;
                                 stack.pop_back();
-                                stack_types.pop_back();
-                                stack_types.back() = DataType::variable;
+                                if (track_types) stack_types.pop_back();
+                                if (track_types) stack_types.back() = DataType::variable;
                                 current_stack_type = DataType::variable;
                                 ++instruction_index;
                                 ++executed_in_code;
-                                ++event_budget;
+                                ++local_eb;
                                 continue;
                             }
                         }
@@ -5465,12 +5584,12 @@ struct GameSession::Impl {
                                     else
                                         dst = std::monostate{};
                                     stack.pop_back();
-                                    stack_types.pop_back();
-                                    stack_types.back() = DataType::variable;
+                                    if (track_types) stack_types.pop_back();
+                                    if (track_types) stack_types.back() = DataType::variable;
                                     current_stack_type = DataType::variable;
                                     ++instruction_index;
                                     ++executed_in_code;
-                                    ++event_budget;
+                                    ++local_eb;
                                     handled_flat_argument = true;
                                 } else {
                                     return bail();
@@ -5506,24 +5625,34 @@ struct GameSession::Impl {
                             if (!base->is_array() || !base->raw_array())
                                 return bail();
                             const auto &arr = *base->raw_array();
-                            const std::int32_t row = (index < 32000) ? 0 : (index / 32000);
-                            const std::int32_t col = (index < 32000) ? index : (index % 32000);
-                            const auto len_it = arr.row_lengths.find(row);
-                            if (len_it == arr.row_lengths.end() || col >= len_it->second) {
-                                dst = std::monostate{};
-                            } else if (const Value *elem = arr.elements.find(index)) {
-                                dst = *elem;
+                            if (index >= 0 && index < 32000 && arr.row0_length > 0) {
+                                if (index >= arr.row0_length) {
+                                    dst = std::monostate{};
+                                } else if (const Value *elem = arr.elements.find(index)) {
+                                    dst = *elem;
+                                } else {
+                                    dst = std::int32_t{0};
+                                }
                             } else {
-                                dst = std::int32_t{0};
+                                const std::int32_t row = (index < 32000) ? 0 : (index / 32000);
+                                const std::int32_t col = (index < 32000) ? index : (index % 32000);
+                                const auto len_it = arr.row_lengths.find(row);
+                                if (len_it == arr.row_lengths.end() || col >= len_it->second) {
+                                    dst = std::monostate{};
+                                } else if (const Value *elem = arr.elements.find(index)) {
+                                    dst = *elem;
+                                } else {
+                                    dst = std::int32_t{0};
+                                }
                             }
                         }
                         stack.pop_back();
-                        stack_types.pop_back();
-                        stack_types.back() = DataType::variable;
+                        if (track_types) stack_types.pop_back();
+                        if (track_types) stack_types.back() = DataType::variable;
                         current_stack_type = DataType::variable;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         continue;
                     }
                     if (kind == 0x80) {
@@ -5539,11 +5668,11 @@ struct GameSession::Impl {
                         if (!read_scope_value(sym, dyn_scope, vm, result))
                             return bail();
                         stack.back() = std::move(result);
-                        stack_types.back() = DataType::variable;
+                        if (track_types) stack_types.back() = DataType::variable;
                         current_stack_type = DataType::variable;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                     if (kind != 0xa0 || sym >= vm_count)
@@ -5640,11 +5769,11 @@ struct GameSession::Impl {
                         if (!ok)
                             return bail();
                         stack.push_back(std::move(result));
-                        stack_types.push_back(DataType::variable);
+                        if (track_types) stack_types.push_back(DataType::variable);
                         current_stack_type = DataType::variable;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                     const auto local_slot =
@@ -5671,36 +5800,36 @@ struct GameSession::Impl {
                             return bail();
                         stack.push_back(std::move(result));
                     }
-                    stack_types.push_back(DataType::variable);
+                    if (track_types) stack_types.push_back(DataType::variable);
                     current_stack_type = DataType::variable;
                 } else if (ins.type1 == DataType::string) {
                     stack.emplace_back(PackageString{package.string_at(ins.reference_value())});
-                    stack_types.push_back(DataType::string);
+                    if (track_types) stack_types.push_back(DataType::string);
                     current_stack_type = DataType::string;
                 } else if (ins.immediate_kind == Instruction::ImmediateKind::int32 &&
                            ins.symbol_id != Instruction::no_symbol) {
                     stack.emplace_back(FunctionReference{ins.symbol_id});
-                    stack_types.push_back(DataType::variable);
+                    if (track_types) stack_types.push_back(DataType::variable);
                     current_stack_type = DataType::variable;
                 } else if (ins.immediate_kind == Instruction::ImmediateKind::int32) {
                     stack.emplace_back(ins.immediate_i32());
-                    stack_types.push_back(ins.type1);
+                    if (track_types) stack_types.push_back(ins.type1);
                     current_stack_type = ins.type1;
                 } else if (ins.immediate_kind == Instruction::ImmediateKind::real64 ||
                            ins.immediate_kind == Instruction::ImmediateKind::real32) {
                     stack.emplace_back(narrow_real_to_value(ins.immediate_real()));
-                    stack_types.push_back(ins.type1);
+                    if (track_types) stack_types.push_back(ins.type1);
                     current_stack_type = ins.type1;
                 } else if (ins.immediate_kind == Instruction::ImmediateKind::int64) {
                     stack.emplace_back(narrow_i64_to_value(ins.immediate_i64()));
-                    stack_types.push_back(ins.type1);
+                    if (track_types) stack_types.push_back(ins.type1);
                     current_stack_type = ins.type1;
                 } else {
                     return bail();
                 }
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::pop: {
@@ -5727,12 +5856,12 @@ struct GameSession::Impl {
                         stack.pop_back();
                         stack.pop_back();
                         stack.pop_back();
-                        stack_types.pop_back();
-                        stack_types.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                     if (vm.write_side_effect() || vm.is_engine())
@@ -5753,12 +5882,12 @@ struct GameSession::Impl {
                             stack.pop_back();
                             stack.pop_back();
                             stack.pop_back();
-                            stack_types.pop_back();
-                            stack_types.pop_back();
-                            stack_types.pop_back();
+                            if (track_types) stack_types.pop_back();
+                            if (track_types) stack_types.pop_back();
+                            if (track_types) stack_types.pop_back();
                             ++instruction_index;
                             ++executed_in_code;
-                            ++event_budget;
+                            ++local_eb;
                             break;
                         }
                     }
@@ -5797,39 +5926,48 @@ struct GameSession::Impl {
                         stack.pop_back();
                         stack.pop_back();
                         stack.pop_back();
-                        stack_types.pop_back();
-                        stack_types.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                     if (!base)
                         return bail();
                     if (!base->is_array() || !base->raw_array())
                         *base = ArrayPtr(new ArrayValue);
-                    ArrayPtr arr_ptr{base->raw_array()};
-                    if (arr_ptr->elements.size() >= 1'000'000)
+                    ArrayValue *arr_raw = base->raw_array();
+                    if (arr_raw->elements.size() >= 1'000'000)
                         return bail();
-                    if (arr_ptr.use_count() > 2) {
-                        arr_ptr = ArrayPtr(new ArrayValue(*arr_ptr));
-                        *base = arr_ptr;
+                    if (arr_raw->ref_count() > 1) {
+                        ArrayPtr copy(new ArrayValue(*arr_raw));
+                        arr_raw = copy.get();
+                        *base = std::move(copy);
                     }
-                    arr_ptr->elements[index] = std::move(val);
-                    const std::int32_t row = (index < 32000) ? 0 : (index / 32000);
-                    const std::int32_t col = (index < 32000) ? index : (index % 32000);
-                    auto &length = arr_ptr->row_lengths[row];
-                    length = std::max<std::int32_t>(length, col + 1);
+                    arr_raw->elements[index] = std::move(val);
+                    if (index >= 0 && index < 32000) {
+                        if (index + 1 > arr_raw->row0_length) {
+                            auto &length = arr_raw->row_lengths[0];
+                            length = std::max<std::int32_t>(length, index + 1);
+                            arr_raw->row0_length = length;
+                        }
+                    } else {
+                        const std::int32_t row = index / 32000;
+                        const std::int32_t col = index % 32000;
+                        auto &length = arr_raw->row_lengths[row];
+                        length = std::max<std::int32_t>(length, col + 1);
+                    }
                     stack.pop_back();
                     stack.pop_back();
                     stack.pop_back();
-                    stack_types.pop_back();
-                    stack_types.pop_back();
-                    stack_types.pop_back();
+                    if (track_types) stack_types.pop_back();
+                    if (track_types) stack_types.pop_back();
+                    if (track_types) stack_types.pop_back();
                     ++instruction_index;
                     ++executed_in_code;
-                    ++event_budget;
+                    ++local_eb;
                     break;
                 }
                 if (kind == 0x80 && ins.type1 != DataType::int16 && sym < vm_count &&
@@ -5848,11 +5986,11 @@ struct GameSession::Impl {
                         return bail();
                     stack.pop_back();
                     stack.pop_back();
-                    stack_types.pop_back();
-                    stack_types.pop_back();
+                    if (track_types) stack_types.pop_back();
+                    if (track_types) stack_types.pop_back();
                     ++instruction_index;
                     ++executed_in_code;
-                    ++event_budget;
+                    ++local_eb;
                     break;
                 }
                 if (ins.type1 == DataType::int16 || stack.empty() ||
@@ -5872,11 +6010,11 @@ struct GameSession::Impl {
                         local_slots[local_slot] = std::move(stack.back());
                         slot_mark_present(local_slot);
                         stack.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                     } else if (Value *vp = lookup_cached_var(sym, &locals)) {
                         *vp = std::move(stack.back());
                         stack.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                     } else {
                         return bail();
                     }
@@ -5884,20 +6022,20 @@ struct GameSession::Impl {
                     if (!fast_write_scoped(sym, scope, vm, stack.back()))
                         return bail();
                     stack.pop_back();
-                    stack_types.pop_back();
+                    if (track_types) stack_types.pop_back();
                 }
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::popz: {
                 if (stack.empty()) { return bail(); }
                 stack.pop_back();
-                stack_types.pop_back();
+                if (track_types) stack_types.pop_back();
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::dup: {
@@ -5911,7 +6049,7 @@ struct GameSession::Impl {
                 }
                 if (extra == 0) {
                     stack.push_back(stack.back());
-                    stack_types.push_back(stack_types.back());
+                    if (track_types) stack_types.push_back(stack_types.back());
                 } else {
                     const auto type_size = [](DataType value) noexcept -> std::size_t {
                         switch (value) {
@@ -5944,24 +6082,25 @@ struct GameSession::Impl {
                     const std::size_t orig = stack.size();
                     for (std::size_t i = first; i < orig; ++i) {
                         stack.push_back(stack[i]);
-                        stack_types.push_back(stack_types[i]);
+                        if (track_types) stack_types.push_back(stack_types[i]);
                     }
                 }
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::conv: {
                 if (stack.empty()) { return bail(); }
                 const auto t2 = ins.type2();
                 auto &top = stack.back();
-                if (t2 == DataType::int32 && top.is_int32()) {
-                    stack_types.back() = t2;
+                if ((t2 == DataType::int32 && top.is_int32()) ||
+                    (t2 == DataType::real && (top.is_int32() || top.is_double()))) {
+                    if (track_types) stack_types.back() = t2;
                     current_stack_type = t2;
                     ++instruction_index;
                     ++executed_in_code;
-                    ++event_budget;
+                    ++local_eb;
                     break;
                 }
                 if (t2 == DataType::boolean) {
@@ -5976,11 +6115,11 @@ struct GameSession::Impl {
                         top = val;
                     }
                 }
-                stack_types.back() = t2;
+                if (track_types) stack_types.back() = t2;
                 current_stack_type = t2;
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::neg: {
@@ -5993,11 +6132,11 @@ struct GameSession::Impl {
                     if (!scalar_num(v, d)) { return bail(); }
                     v = -d;
                 }
-                stack_types.back() = DataType::variable;
+                if (track_types) stack_types.back() = DataType::variable;
                 current_stack_type = DataType::variable;
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::bit_not: {
@@ -6010,11 +6149,11 @@ struct GameSession::Impl {
                 } else {
                     { return bail(); }
                 }
-                stack_types.back() = DataType::variable;
+                if (track_types) stack_types.back() = DataType::variable;
                 current_stack_type = DataType::variable;
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::bit_and:
@@ -6037,13 +6176,13 @@ struct GameSession::Impl {
                     : opcode == Opcode::shl ? static_cast<std::int32_t>(static_cast<std::uint32_t>(a) << b)
                                             : (a >> b);
                 stack.pop_back();
-                stack_types.pop_back();
+                if (track_types) stack_types.pop_back();
                 stack.back() = res;
-                stack_types.back() = DataType::variable;
+                if (track_types) stack_types.back() = DataType::variable;
                 current_stack_type = DataType::variable;
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::add:
@@ -6064,25 +6203,41 @@ struct GameSession::Impl {
                         const bool res = (c == 1 ? ia < ib : c == 2 ? ia <= ib : c == 3 ? ia == ib :
                                           c == 4 ? ia != ib : c == 5 ? ia >= ib : ia > ib);
                         stack.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                         stack.back() = res;
-                        stack_types.back() = DataType::boolean;
+                        if (track_types) stack_types.back() = DataType::boolean;
                         current_stack_type = DataType::boolean;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
+                        break;
+                    }
+                    if (opcode == Opcode::add || opcode == Opcode::sub || opcode == Opcode::mul) {
+                        Value res;
+                        if (opcode == Opcode::mul)
+                            inline_i32_mul(ia, ib, res);
+                        else
+                            inline_i32_addsub(opcode == Opcode::sub, ia, ib, res);
+                        stack.pop_back();
+                        if (track_types) stack_types.pop_back();
+                        stack.back() = std::move(res);
+                        if (track_types) stack_types.back() = DataType::variable;
+                        current_stack_type = DataType::variable;
+                        ++instruction_index;
+                        ++executed_in_code;
+                        ++local_eb;
                         break;
                     }
                     Value res;
                     if (fast_i32_arith(opcode, ia, ib, res)) {
                         stack.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                         stack.back() = res;
-                        stack_types.back() = DataType::variable;
+                        if (track_types) stack_types.back() = DataType::variable;
                         current_stack_type = DataType::variable;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                 }
@@ -6095,13 +6250,13 @@ struct GameSession::Impl {
                         static_cast<std::uint32_t>(rb >> 32) == kPkgCharHi && (cmp == 3 || cmp == 4)) {
                         const bool eq = (static_cast<std::uint32_t>(lb) == static_cast<std::uint32_t>(rb));
                         stack.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                         stack.back() = (cmp == 3) ? eq : !eq;
-                        stack_types.back() = DataType::boolean;
+                        if (track_types) stack_types.back() = DataType::boolean;
                         current_stack_type = DataType::boolean;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                 }
@@ -6111,18 +6266,15 @@ struct GameSession::Impl {
                     if (opcode == Opcode::add) {
                         if (a.size() + b.size() > 1'048'576)
                             { return bail(); }
-                        std::string result;
-                        result.reserve(a.size() + b.size());
-                        result.append(a).append(b);
-                        Value res{std::move(result)};
+                        Value res = concat_strings_slow(a, b);
                         stack.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                         stack.back() = std::move(res);
-                        stack_types.back() = DataType::variable;
+                        if (track_types) stack_types.back() = DataType::variable;
                         current_stack_type = DataType::variable;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                     if (opcode == Opcode::cmp) {
@@ -6140,13 +6292,13 @@ struct GameSession::Impl {
                                              : c > 0;
                         }
                         stack.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                         stack.back() = res;
-                        stack_types.back() = DataType::boolean;
+                        if (track_types) stack_types.back() = DataType::boolean;
                         current_stack_type = DataType::boolean;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                 }
@@ -6174,14 +6326,14 @@ struct GameSession::Impl {
                 else if (opcode == Opcode::mod) res = std::fmod(a, b);
                 else res = compare_numbers(a, b, ins.comparison(), comparison_epsilon);
                 stack.pop_back();
-                stack_types.pop_back();
+                if (track_types) stack_types.pop_back();
                 stack.back() = std::move(res);
                 const DataType dt = (opcode == Opcode::cmp) ? DataType::boolean : DataType::variable;
-                stack_types.back() = dt;
+                if (track_types) stack_types.back() = dt;
                 current_stack_type = dt;
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::branch: {
@@ -6189,16 +6341,16 @@ struct GameSession::Impl {
                 if (bt >= n_ins) {
                     out_result = std::monostate{};
                     ++executed_in_code;
-                    ++event_budget;
-                    return true;
+                    ++local_eb;
+                    { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
                 }
-                if (bt <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                if (bt <= instruction_index && local_eb > 20'000'000) [[unlikely]] {
                     pc = ins_arr[instruction_index].offset;
-                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                    { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; throw_event_budget_exhausted(program.origin + pc); }
                 }
                 instruction_index = bt;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::branch_true:
@@ -6216,27 +6368,27 @@ struct GameSession::Impl {
                 else
                     cond = value_truthy(bv);
                 stack.pop_back();
-                stack_types.pop_back();
+                if (track_types) stack_types.pop_back();
                 const bool take = (opcode == Opcode::branch_true) ? cond : !cond;
                 if (take && bt >= n_ins) {
                     out_result = std::monostate{};
                     ++executed_in_code;
-                    ++event_budget;
-                    return true;
+                    ++local_eb;
+                    { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
                 }
-                if (take && bt <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                if (take && bt <= instruction_index && local_eb > 20'000'000) [[unlikely]] {
                     pc = ins_arr[instruction_index].offset;
-                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                    { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; throw_event_budget_exhausted(program.origin + pc); }
                 }
                 instruction_index = take ? bt : (instruction_index + 1);
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::call: {
-                if (event_budget > 20'000'000) [[unlikely]] {
+                if (local_eb > 20'000'000) [[unlikely]] {
                     pc = ins_arr[instruction_index].offset;
-                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                    { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; throw_event_budget_exhausted(program.origin + pc); }
                 }
                 if (ins.symbol_id == Instruction::no_symbol ||
                     static_cast<std::size_t>(ins.symbol_id) >= fn_target_count)
@@ -6258,24 +6410,24 @@ struct GameSession::Impl {
                                                  static_cast<unsigned char>(sv[static_cast<std::size_t>(at)]))
                                            : Value::from_raw_bits(Value::kImmPkgEmpty);
                         stack.pop_back();
-                        stack_types.pop_back();
+                        if (track_types) stack_types.pop_back();
                         stack.back() = std::move(result);
-                        stack_types.back() = DataType::variable;
+                        if (track_types) stack_types.back() = DataType::variable;
                         current_stack_type = DataType::variable;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                 } else if (target.builtin == &Impl::builtin_string_length && count == 1) {
                     const Value &sval = stack.back();
                     if (sval.is_string()) {
                         stack.back() = Value(static_cast<std::int32_t>(sval.as_string_view().size()));
-                        stack_types.back() = DataType::variable;
+                        if (track_types) stack_types.back() = DataType::variable;
                         current_stack_type = DataType::variable;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
                 } else if (target.builtin == &Impl::builtin_ord && count == 1) {
@@ -6284,22 +6436,85 @@ struct GameSession::Impl {
                         const std::string_view sv = sval.as_string_view();
                         stack.back() = Value(static_cast<std::int32_t>(
                             sv.empty() ? 0 : static_cast<unsigned char>(sv[0])));
-                        stack_types.back() = DataType::variable;
+                        if (track_types) stack_types.back() = DataType::variable;
                         current_stack_type = DataType::variable;
                         ++instruction_index;
                         ++executed_in_code;
-                        ++event_budget;
+                        ++local_eb;
                         break;
                     }
+#if REGML_DSI
+                } else if (target.builtin == &Impl::builtin_fast_abs && count == 1 && stack.back().is_int32()) {
+                    const std::int32_t v = stack.back().as_int32();
+                    if (v != INT32_MIN) {
+                        stack.back() = Value(v < 0 ? -v : v);
+                        if (track_types) stack_types.back() = DataType::variable;
+                        current_stack_type = DataType::variable;
+                        ++instruction_index;
+                        ++executed_in_code;
+                        ++local_eb;
+                        break;
+                    }
+#endif
                 } else if ((target.builtin == &Impl::builtin_round ||
                             target.builtin == &Impl::builtin_floor ||
                             target.builtin == &Impl::builtin_ceil) &&
                            count == 1 && stack.back().is_int32()) {
-                    stack_types.back() = DataType::variable;
+                    if (track_types) stack_types.back() = DataType::variable;
                     current_stack_type = DataType::variable;
                     ++instruction_index;
                     ++executed_in_code;
-                    ++event_budget;
+                    ++local_eb;
+                    break;
+                }
+#if REGML_DSI
+                if (count > 0 && target.builtin) {
+                    Value fast_res;
+                    if (try_dispatch_direct_stack_builtin(
+                            target.builtin, stack.data() + (stack.size() - count),
+                            count, self, other, fast_res)) {
+                        for (std::size_t i = 0; i < count; ++i) {
+                            stack.pop_back();
+                            if (track_types) stack_types.pop_back();
+                        }
+                        stack.push_back(std::move(fast_res));
+                        if (track_types) stack_types.push_back(DataType::variable);
+                        current_stack_type = DataType::variable;
+                        ++instruction_index;
+                        ++executed_in_code;
+                        ++local_eb;
+                        break;
+                    }
+                }
+#endif
+                if (count <= 1) {
+                    const std::span<const Value> direct_args =
+                        (count == 1) ? std::span<const Value>(&stack.back(), 1) : std::span<const Value>{};
+                    Value result;
+                    event_budget = local_eb;
+                    if (target.script_code >= 0) {
+                        result = execute(target.script_code, self, direct_args, other, struct_self);
+                    } else if (target.builtin) {
+                        const auto &name =
+                            linked.functions[static_cast<std::size_t>(ins.symbol_id)].name;
+                        result = (this->*target.builtin)(name, direct_args, self, other, struct_self);
+                    } else {
+                        const auto &name =
+                            linked.functions[static_cast<std::size_t>(ins.symbol_id)].name;
+                        result = call(name, direct_args, self, other, struct_self, target.builtin_index);
+                    }
+                    local_eb = event_budget;
+                    if (count == 1) {
+                        stack.back() = std::move(result);
+                        if (track_types) stack_types.back() = DataType::variable;
+                    } else {
+                        stack.push_back(std::move(result));
+                        if (track_types) stack_types.push_back(DataType::variable);
+                    }
+                    current_stack_type = DataType::variable;
+                    ++instruction_index;
+                    ++executed_in_code;
+                    ++local_eb;
                     break;
                 }
                 auto &args = scratch.arguments;
@@ -6309,9 +6524,10 @@ struct GameSession::Impl {
                 for (std::size_t i = 0; i < count; ++i) {
                     args.push_back(std::move(stack.back()));
                     stack.pop_back();
-                    stack_types.pop_back();
+                    if (track_types) stack_types.pop_back();
                 }
                 Value result;
+                event_budget = local_eb;
                 if (target.script_code >= 0) {
                     result = execute(target.script_code, self, args, other, struct_self);
                 } else if (target.builtin) {
@@ -6323,199 +6539,32 @@ struct GameSession::Impl {
                         linked.functions[static_cast<std::size_t>(ins.symbol_id)].name;
                     result = call(name, args, self, other, struct_self, target.builtin_index);
                 }
+                local_eb = event_budget;
                 args.clear();
                 stack.push_back(std::move(result));
-                stack_types.push_back(DataType::variable);
+                if (track_types) stack_types.push_back(DataType::variable);
                 current_stack_type = DataType::variable;
                 ++instruction_index;
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
-            case Opcode::call_v: {
-                const auto count = static_cast<std::size_t>(ins.word & 0xff);
-                if (stack.size() < count + 2 || stack.size() >= 4096 + count + 2)
-                    { return bail(); }
-                const auto function = pop_value();
-                const auto receiver = pop_value();
-                auto &args = scratch.arguments;
-                args.clear();
-                if (args.capacity() < count)
-                    args.reserve(count);
-                for (std::size_t i = 0; i < count; ++i)
-                    args.push_back(pop_value());
-                Value result;
-                if (const auto callable = value_get_if<CallablePtr>(&function)) {
-                    if (!*callable || !(*callable)->invoke)
-                        { return bail(); }
-                    if (!(*callable)->bound && (*callable)->symbol_id != Instruction::no_symbol) {
-                        if (const auto object = value_get_if<StructPtr>(&receiver))
-                            result = invoke_function((*callable)->symbol_id, args, {}, other, *object);
-                        else
-                            result = invoke_function((*callable)->symbol_id, args,
-                                                     instance_for_value(receiver, self, other), other);
-                    } else {
-                        const auto caller = instance_for_value(receiver, self, other);
-                        result = (*callable)->invoke(
-                            args, caller ? std::optional<int>{caller->id} : std::nullopt);
-                    }
-                } else if (const auto reference = value_get_if<FunctionReference>(&function)) {
-                    if (const auto object = value_get_if<StructPtr>(&receiver))
-                        result = invoke_function(reference->symbol_id, args, {}, other, *object);
-                    else
-                        result = invoke_function(reference->symbol_id, args,
-                                                 instance_for_value(receiver, self, other), other);
-                } else {
-                    { return bail(); }
-                }
-                args.clear();
-                stack.push_back(std::move(result));
-                stack_types.push_back(DataType::variable);
-                current_stack_type = DataType::variable;
-                ++instruction_index;
-                ++executed_in_code;
-                ++event_budget;
-                break;
-            }
-            case Opcode::extended: {
-                const auto sub = regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
-                if (sub == -11) {
-                    if (ins.immediate_kind != Instruction::ImmediateKind::int32 || stack.size() >= 4096)
-                        { return bail(); }
-                    if (ins.symbol_id != Instruction::no_symbol)
-                        stack.emplace_back(FunctionReference{ins.symbol_id});
-                    else
-                        stack.emplace_back(ins.immediate_i32());
-                    stack_types.push_back(DataType::variable);
-                    current_stack_type = DataType::variable;
-                } else if (sub == -1) {
-                    if (stack.empty())
-                        { return bail(); }
-                    double index = 0;
-                    if (!scalar_num(stack.back(), index) || index < 0 || index >= 32000)
-                        { return bail(); }
-                } else if (sub == -2 || sub == -4) {
-                    if (stack.size() < 2 || stack.size() >= 4096)
-                        { return bail(); }
-                    const auto &array_value = stack[stack.size() - 2];
-                    const auto &index_value = stack.back();
-                    double index_d = 0;
-                    if (!scalar_num(index_value, index_d) || index_d < 0 ||
-                        index_d >= 32000.0 * 32000.0)
-                        { return bail(); }
-                    const auto index = static_cast<std::int32_t>(index_d);
-                    const auto array = value_get_if<ArrayPtr>(&array_value);
-                    if (!array || !*array) {
-                        if (sub != -2)
-                            { return bail(); }
-                        stack.pop_back();
-                        stack.pop_back();
-                        stack_types.pop_back();
-                        stack_types.pop_back();
-                        stack.emplace_back(std::monostate{});
-                        stack_types.push_back(DataType::variable);
-                        current_stack_type = DataType::variable;
-                        ++instruction_index;
-                        ++executed_in_code;
-                        ++event_budget;
-                        break;
-                    }
-                    if (sub == -2) {
-                        const auto *found = (*array)->elements.find(index);
-                        Value result = found ? *found : Value{std::monostate{}};
-                        stack.pop_back();
-                        stack.pop_back();
-                        stack_types.pop_back();
-                        stack_types.pop_back();
-                        stack.push_back(std::move(result));
-                    } else {
-                        auto *found = (*array)->elements.find(index);
-                        if (!found || !value_holds<ArrayPtr>(*found) ||
-                            !value_get<ArrayPtr>(*found)) {
-                            (*array)->elements[index] = ArrayPtr(new ArrayValue);
-                            auto &length = (*array)->row_lengths[index / 32000];
-                            length = std::max<std::int32_t>(
-                                length, static_cast<std::int32_t>(index % 32000 + 1));
-                        }
-                        Value result = (*array)->elements.at(index);
-                        stack.pop_back();
-                        stack.pop_back();
-                        stack_types.pop_back();
-                        stack_types.pop_back();
-                        stack.push_back(std::move(result));
-                    }
-                    stack_types.push_back(DataType::variable);
-                    current_stack_type = DataType::variable;
-                } else if (sub == -3) {
-                    if (stack.size() < 3)
-                        { return bail(); }
-                    const auto &value = stack[stack.size() - 3];
-                    const auto &array_value = stack[stack.size() - 2];
-                    const auto &index_value = stack.back();
-                    double index_d = 0;
-                    if (!scalar_num(index_value, index_d) || index_d < 0 ||
-                        index_d >= 32000.0 * 32000.0)
-                        { return bail(); }
-                    const auto index = static_cast<std::int32_t>(index_d);
-                    const auto array = value_get_if<ArrayPtr>(&array_value);
-                    if (!array || !*array)
-                        { return bail(); }
-                    (*array)->elements[index] = value;
-                    auto &length = (*array)->row_lengths[index / 32000];
-                    length = std::max<std::int32_t>(
-                        length, static_cast<std::int32_t>(index % 32000 + 1));
-                    stack.pop_back();
-                    stack.pop_back();
-                    stack.pop_back();
-                    stack_types.pop_back();
-                    stack_types.pop_back();
-                    stack_types.pop_back();
-                } else if (sub == -5) {
-                    if (stack.empty())
-                        { return bail(); }
-                    stack.pop_back();
-                    stack_types.pop_back();
-                } else if (sub == -6) {
-                    if (stack.size() >= 4096)
-                        { return bail(); }
-                    stack.emplace_back(static_initialized.contains(code));
-                    stack_types.push_back(DataType::variable);
-                    current_stack_type = DataType::variable;
-                } else if (sub == -7) {
-                    static_initialized.insert(code);
-                } else if (sub == -8 || sub == -9) {
-                    // Reference-counted arrays need no explicit GC roots.
-                } else if (sub == -10) {
-                    if (stack.empty() || stack.size() >= 4096)
-                        { return bail(); }
-                    Value value = pop_value();
-                    const bool is_undefined = value_holds<std::monostate>(value);
-                    stack.push_back(value);
-                    stack.push_back(is_undefined);
-                    stack_types.push_back(DataType::variable);
-                    stack_types.push_back(DataType::variable);
-                    current_stack_type = DataType::variable;
-                } else {
-                    { return bail(); }
-                }
-                ++instruction_index;
-                ++executed_in_code;
-                ++event_budget;
-                break;
-            }
+            case Opcode::call_v:
+            case Opcode::extended:
+                return bail();
             case Opcode::ret: {
                 if (stack.empty())
                     { return bail(); }
                 out_result = pop_value();
                 ++executed_in_code;
-                ++event_budget;
-                return true;
+                ++local_eb;
+                { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
             }
             case Opcode::exit: {
                 out_result = std::int32_t{0};
                 ++executed_in_code;
-                ++event_budget;
-                return true;
+                ++local_eb;
+                { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
             }
             case Opcode::push_env: {
                 auto &environments = scratch.environments;
@@ -6562,8 +6611,8 @@ struct GameSession::Impl {
                     if (dest >= n_ins) {
                         out_result = std::monostate{};
                         ++executed_in_code;
-                        ++event_budget;
-                        return true;
+                        ++local_eb;
+                        { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
                     }
                     instruction_index = dest;
                 } else {
@@ -6574,7 +6623,7 @@ struct GameSession::Impl {
                     ++instruction_index;
                 }
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             case Opcode::pop_env: {
@@ -6600,8 +6649,8 @@ struct GameSession::Impl {
                     if (bt == std::numeric_limits<std::uint32_t>::max()) {
                         out_result = std::monostate{};
                         ++executed_in_code;
-                        ++event_budget;
-                        return true;
+                        ++local_eb;
+                        { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
                     }
                     instruction_index = bt;
                 } else {
@@ -6619,7 +6668,7 @@ struct GameSession::Impl {
                     ++instruction_index;
                 }
                 ++executed_in_code;
-                ++event_budget;
+                ++local_eb;
                 break;
             }
             default:
@@ -6627,7 +6676,7 @@ struct GameSession::Impl {
             }
         }
         out_result = std::monostate{};
-        return true;
+        { instruction_index_out = instruction_index; executed_in_code_out = executed_in_code; event_budget = local_eb; return true; }
     }
     Value execute(int code,
                   InstancePtr self,
@@ -6664,8 +6713,8 @@ struct GameSession::Impl {
                 --depth;
 #if REGML_DSI
                 if (linked.lazy_programs &&
-                    ((depth == 0 && linked.decoded_program_bytes > 6 * 1024 * 1024) ||
-                     linked.decoded_program_bytes > 8 * 1024 * 1024))
+                    ((depth == 0 && linked.decoded_program_bytes > 1024 * 1024) ||
+                     linked.decoded_program_bytes > 1536 * 1024))
                     linked.release_programs(std::span<const std::size_t>(active_programs.data(), depth));
 #else
                 if (depth == 0)
@@ -7037,11 +7086,17 @@ struct GameSession::Impl {
         struct ScratchGuard {
             VmScratch &scratch;
             ~ScratchGuard() {
-                scratch.locals.clear();
-                for (std::size_t i = 0; i < scratch.local_slot_used; ++i)
-                    scratch.local_slots[i] = std::monostate{};
-                scratch.local_slot_used = 0;
-                scratch.local_slot_present.fill(0);
+                if (!scratch.locals.empty())
+                    scratch.locals.clear();
+                if (scratch.local_slot_used != 0) {
+                    const std::size_t used = scratch.local_slot_used;
+                    for (std::size_t i = 0; i < used; ++i)
+                        scratch.local_slots[i] = std::monostate{};
+                    const std::size_t words = (used + 63) >> 6;
+                    for (std::size_t w = 0; w < words; ++w)
+                        scratch.local_slot_present[w] = 0;
+                    scratch.local_slot_used = 0;
+                }
                 scratch.stack.clear();
                 scratch.stack_types.clear();
                 scratch.arguments.clear();
@@ -7120,21 +7175,25 @@ struct GameSession::Impl {
         std::size_t pc = package.code().at(static_cast<std::size_t>(code)).entry_offset;
         std::size_t instruction_index = 0;
         if (!streamed) {
-            const auto entry_instruction = program.instruction_at(pc);
-            if (!entry_instruction)
-                throw Error(ErrorKind::vm, "code entry is not an instruction boundary", program.origin + pc);
-            instruction_index = *entry_instruction;
+            if (pc == 0 && !program.instructions.empty()) {
+                instruction_index = 0;
+            } else {
+                const auto entry_instruction = program.instruction_at(pc);
+                if (!entry_instruction)
+                    throw Error(ErrorKind::vm, "code entry is not an instruction boundary", program.origin + pc);
+                instruction_index = *entry_instruction;
+            }
         } else if (pc >= program.byte_length) {
             throw Error(ErrorKind::vm, "code entry is out of range", program.origin + pc);
-        }
-        if (scratch.branch_cache_code != static_cast<std::size_t>(code)) {
-            scratch.branch_cache.fill(VmScratch::BranchCacheEntry{});
-            scratch.branch_cache_code = static_cast<std::size_t>(code);
         }
         const auto instruction_at = [&](std::size_t offset) -> std::optional<std::size_t> {
             if constexpr (build_instruction_index) {
                 return program.instruction_at(offset);
             } else {
+                if (scratch.branch_cache_code != static_cast<std::size_t>(code)) {
+                    scratch.branch_cache.fill(VmScratch::BranchCacheEntry{});
+                    scratch.branch_cache_code = static_cast<std::size_t>(code);
+                }
                 if (offset > std::numeric_limits<std::uint32_t>::max())
                     return program.instruction_at(offset);
                 const auto cache_offset = static_cast<std::uint32_t>(offset);
@@ -7197,9 +7256,10 @@ struct GameSession::Impl {
             }
         } hottest_guard{
             *this, code, streamed ? 0 : program.instructions.size(),
-            profile_tick_timing && !event_stack.empty() && event_stack.back().type == 8,
+            profile_tick_timing && depth == 1 && !event_stack.empty() && event_stack.back().type == 8,
 #if REGML_DSI
-            profile_tick_timing ? dsi_timer_ticks() : std::uint64_t{0}
+            (profile_tick_timing && depth == 1 && !event_stack.empty() && event_stack.back().type == 8)
+                ? dsi_timer_ticks() : std::uint64_t{0}
 #else
             0
 #endif
@@ -7587,6 +7647,7 @@ struct GameSession::Impl {
                                     auto &length = (*array)->row_lengths[row];
                                     length =
                                         std::max<std::int32_t>(length, static_cast<std::int32_t>(col + 1));
+                                    if (row == 0) (*array)->row0_length = length;
                                 }
                                 return (*array)->elements.at(array_index);
                             }
@@ -7600,6 +7661,7 @@ struct GameSession::Impl {
                                 (*array)->elements[array_index] = value;
                                 auto &length = (*array)->row_lengths[row];
                                 length = std::max<std::int32_t>(length, static_cast<std::int32_t>(col + 1));
+                                if (row == 0) (*array)->row0_length = length;
                                 return value;
                             }
                             const auto length = (*array)->row_lengths.find(row);
@@ -8386,6 +8448,7 @@ struct GameSession::Impl {
                                 auto &length = (*array)->row_lengths[index / 32000];
                                 length = std::max<std::int32_t>(length,
                                                                 static_cast<std::int32_t>(index % 32000 + 1));
+                                if (index < 32000) (*array)->row0_length = length;
                             }
                             push((*array)->elements.at(index));
                         }
@@ -8399,6 +8462,7 @@ struct GameSession::Impl {
                         (*array)->elements[index] = value;
                         auto &length = (*array)->row_lengths[index / 32000];
                         length = std::max<std::int32_t>(length, static_cast<std::int32_t>(index % 32000 + 1));
+                        if (index < 32000) (*array)->row0_length = length;
                     } else if (sub == -5) {
                         (void)pop();
                     } else if (sub == -6) {
@@ -8985,6 +9049,215 @@ struct GameSession::Impl {
             return static_cast<std::int32_t>(r);
         return r;
     }
+#if REGML_DSI
+    [[gnu::noinline, gnu::optimize("Os")]] bool try_dispatch_direct_stack_builtin(
+        BuiltinFn fn, const Value *base, std::size_t count,
+        const InstancePtr &self, const InstancePtr &other, Value &out) {
+        if (fn == &Impl::builtin_draw_text_transformed && count == 6) {
+            if (!base[3].is_string()) [[unlikely]] return false;
+            for (std::size_t i = 0; i < 6; ++i)
+                if (i != 3 && !base[i].is_int32() && !base[i].is_double()) [[unlikely]] return false;
+            const auto arg = [base](std::size_t i) noexcept { return value_number(base[5 - i]); };
+            assets.draw_text(fast_builtin_canvas(), draw_font, arg(0), arg(1),
+                             base[3].as_string_view(), draw_color, draw_alpha, halign, valign,
+                             arg(3), arg(4), arg(5));
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_h_real && count == 1) {
+            const Value &v = base[0];
+            if (v.is_string()) {
+                const std::string_view sv = v.as_string_view();
+                if (sv.size() == 1 && sv[0] >= '0' && sv[0] <= '9') {
+                    out = static_cast<std::int32_t>(sv[0] - '0');
+                    return true;
+                }
+                if (sv.empty()) {
+                    out = std::int32_t{0};
+                    return true;
+                }
+                return false;
+            }
+            if (v.is_int32() || v.is_double()) {
+                out = v;
+                return true;
+            }
+            return false;
+        }
+        if (fn == &Impl::builtin_string_width && count == 1) {
+            if (!base[0].is_string()) [[unlikely]] return false;
+            out = narrow_real_to_value(assets.text_width(draw_font, base[0].as_string_view()));
+            return true;
+        }
+        if (fn == &Impl::builtin_draw_set_font && count == 1) {
+            if (!base[0].is_int32() && !base[0].is_double()) [[unlikely]] return false;
+            draw_font = static_cast<int>(value_number(base[0]));
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_draw_set_alpha && count == 1) {
+            if (!base[0].is_int32() && !base[0].is_double()) [[unlikely]] return false;
+            const double next_alpha = value_number(base[0]);
+            if (draw_alpha != next_alpha) {
+                draw_alpha = next_alpha;
+                fast_builtin_canvas().alpha(draw_alpha);
+            }
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_draw_set_color && count == 1) {
+            if (!base[0].is_int32() && !base[0].is_double()) [[unlikely]] return false;
+            const auto next_color = static_cast<unsigned>(value_number(base[0]));
+            if (draw_color != next_color) {
+                draw_color = next_color;
+                fast_builtin_canvas().color(draw_color);
+            }
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_fast_random && count == 1) {
+            if (!base[0].is_int32() && !base[0].is_double()) [[unlikely]] return false;
+            const float u = static_cast<float>(next_fast_u32() >> 8) * (1.0f / 16777216.0f);
+            out = static_cast<double>(u) * value_number(base[0]);
+            return true;
+        }
+        if (fn == &Impl::builtin_draw_sprite_ext && count == 9) {
+            for (std::size_t i = 0; i < 9; ++i)
+                if (!base[i].is_int32() && !base[i].is_double()) [[unlikely]] return false;
+            const auto arg = [base](std::size_t i) noexcept { return value_number(base[8 - i]); };
+            const double subimg = arg(1);
+            assets.draw_sprite(fast_builtin_canvas(), static_cast<int>(arg(0)),
+                               subimg < 0 ? value_number(self->v_image_index) : subimg,
+                               arg(2), arg(3), arg(4), arg(5), arg(6),
+                               static_cast<unsigned>(arg(7)), arg(8));
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_draw_sprite && count == 4) {
+            for (std::size_t i = 0; i < 4; ++i)
+                if (!base[i].is_int32() && !base[i].is_double()) [[unlikely]] return false;
+            const auto arg = [base](std::size_t i) noexcept { return value_number(base[3 - i]); };
+            const double subimg = arg(1);
+            assets.draw_sprite(fast_builtin_canvas(), static_cast<int>(arg(0)),
+                               subimg < 0 ? value_number(self->v_image_index) : subimg,
+                               arg(2), arg(3), 1, 1, 0, 0xffffff, draw_alpha);
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_floor && count == 1) {
+            if (!base[0].is_double()) [[unlikely]] return false;
+            const double r = std::floor(base[0].as_double());
+            out = (std::isfinite(r) && r >= -2147483648.0 && r <= 2147483647.0)
+                      ? Value{static_cast<std::int32_t>(r)}
+                      : Value{r};
+            return true;
+        }
+        if (fn == &Impl::builtin_round && count == 1) {
+            if (!base[0].is_double()) [[unlikely]] return false;
+            const double r = std::nearbyint(base[0].as_double());
+            out = (std::isfinite(r) && r >= -2147483648.0 && r <= 2147483647.0)
+                      ? Value{static_cast<std::int32_t>(r)}
+                      : Value{r};
+            return true;
+        }
+        if (fn == &Impl::builtin_fast_draw_sprite_part_ext && count == 12) {
+            for (std::size_t i = 0; i < 12; ++i)
+                if (!base[i].is_int32() && !base[i].is_double()) [[unlikely]] return false;
+            const auto arg = [base](std::size_t i) noexcept { return value_number(base[11 - i]); };
+            const double subimg = arg(1);
+            assets.draw_sprite_part(fast_builtin_canvas(), static_cast<int>(arg(0)),
+                                    subimg < 0 ? value_number(self->v_image_index) : subimg,
+                                    arg(2), arg(3), arg(4), arg(5), arg(6), arg(7),
+                                    arg(8), arg(9), static_cast<unsigned>(arg(10)), arg(11));
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_fast_draw_sprite_part && count == 8) {
+            for (std::size_t i = 0; i < 8; ++i)
+                if (!base[i].is_int32() && !base[i].is_double()) [[unlikely]] return false;
+            const auto arg = [base](std::size_t i) noexcept { return value_number(base[7 - i]); };
+            const double subimg = arg(1);
+            assets.draw_sprite_part(fast_builtin_canvas(), static_cast<int>(arg(0)),
+                                    subimg < 0 ? value_number(self->v_image_index) : subimg,
+                                    arg(2), arg(3), arg(4), arg(5), arg(6), arg(7),
+                                    1, 1, 0xffffff, draw_alpha);
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_draw_rectangle && count == 5) {
+            for (std::size_t i = 0; i < 5; ++i)
+                if (!base[i].is_int32() && !base[i].is_double()) [[unlikely]] return false;
+            const auto arg = [base](std::size_t i) noexcept { return value_number(base[4 - i]); };
+            assets.rectangle(fast_builtin_canvas(), arg(0), arg(1), arg(2), arg(3), arg(4) != 0.0);
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_fast_sin && count == 1) {
+            if (!base[0].is_int32() && !base[0].is_double()) [[unlikely]] return false;
+            float c = 0.0f, s = 0.0f;
+            constexpr float kRadToDeg = 57.29577951308232f;
+            dsi_gpu_sincos_deg(static_cast<float>(value_number(base[0])) * kRadToDeg, c, s);
+            out = static_cast<double>(s);
+            return true;
+        }
+        if (fn == &Impl::builtin_fast_cos && count == 1) {
+            if (!base[0].is_int32() && !base[0].is_double()) [[unlikely]] return false;
+            float c = 0.0f, s = 0.0f;
+            constexpr float kRadToDeg = 57.29577951308232f;
+            dsi_gpu_sincos_deg(static_cast<float>(value_number(base[0])) * kRadToDeg, c, s);
+            out = static_cast<double>(c);
+            return true;
+        }
+        if (fn == &Impl::builtin_fast_abs && count == 1) {
+            if (!base[0].is_double()) [[unlikely]] return false;
+            out = std::fabs(base[0].as_double());
+            return true;
+        }
+        if (fn == &Impl::builtin_ossafe_fill_rectangle && count == 4) {
+            for (std::size_t i = 0; i < 4; ++i)
+                if (!base[i].is_int32() && !base[i].is_double()) [[unlikely]] return false;
+            const auto arg = [base](std::size_t i) noexcept { return value_number(base[3 - i]); };
+            assets.rectangle(fast_builtin_canvas(), arg(0), arg(1), arg(2), arg(3), false);
+            out = std::monostate{};
+            return true;
+        }
+        if (fn == &Impl::builtin_fast_collision_rectangle && count == 7) {
+            for (std::size_t i = 0; i < 7; ++i)
+                if (!base[i].is_int32() && !base[i].is_double()) [[unlikely]] return false;
+            const auto arg = [base](std::size_t i) noexcept { return static_cast<float>(value_number(base[6 - i])); };
+            const float x1 = arg(0), y1 = arg(1), x2 = arg(2), y2 = arg(3);
+            const int object = static_cast<int>(arg(4));
+            const bool exclude = arg(6) != 0.0f;
+            const float min_x = x1 < x2 ? x1 : x2;
+            const float max_x = x1 < x2 ? x2 : x1;
+            const float min_y = y1 < y2 ? y1 : y2;
+            const float max_y = y1 < y2 ? y2 : y1;
+            if (object >= 0 && object < min_instance_id) {
+                ensure_object_instance_index();
+                if (static_cast<std::size_t>(object) < object_instance_indices.size()) {
+                    for (const auto index : object_instance_indices[static_cast<std::size_t>(object)]) {
+                        const auto &inst = instances[index];
+                        if (!inst->alive || inst->deactivated || (exclude && inst == self))
+                            continue;
+                        const auto b = bounds(*inst);
+                        if (!b.valid)
+                            continue;
+                        if (max_x >= static_cast<float>(b.left) && min_x < static_cast<float>(b.right) &&
+                            max_y >= static_cast<float>(b.top) && min_y < static_cast<float>(b.bottom)) {
+                            out = std::int32_t{inst->id};
+                            return true;
+                        }
+                    }
+                }
+                out = std::int32_t{-4};
+                return true;
+            }
+            out = collision_rectangle_fallback(min_x, max_x, min_y, max_y, object, exclude, self, other);
+            return true;
+        }
+        return false;
+    }
+#endif
     Value builtin_ossafe_fill_rectangle(std::string_view, std::span<const Value> args, const InstancePtr &,
                                         const InstancePtr &, const StructPtr &) {
         assets.rectangle(fast_builtin_canvas(), builtin_arg_number(args, 0), builtin_arg_number(args, 1),
@@ -9041,7 +9314,26 @@ struct GameSession::Impl {
         }
         return std::fabs(builtin_arg_number(args, 0));
     }
-    Value builtin_fast_collision_rectangle(std::string_view, std::span<const Value> args,
+    [[gnu::noinline, gnu::optimize("Os")]] std::int32_t collision_rectangle_fallback(
+        float min_x, float max_x, float min_y, float max_y, int object, bool exclude,
+        const InstancePtr &self, const InstancePtr &other) {
+        std::int32_t hit = -4;
+        visit_active_targets(object, self, other, [&](const InstancePtr &i) {
+            if (exclude && i == self)
+                return false;
+            const auto b = bounds(*i);
+            if (!b.valid)
+                return false;
+            if (max_x >= static_cast<float>(b.left) && min_x < static_cast<float>(b.right) &&
+                max_y >= static_cast<float>(b.top) && min_y < static_cast<float>(b.bottom)) {
+                hit = std::int32_t{i->id};
+                return true;
+            }
+            return false;
+        });
+        return hit;
+    }
+    [[gnu::optimize("Os")]] Value builtin_fast_collision_rectangle(std::string_view, std::span<const Value> args,
                                            const InstancePtr &self, const InstancePtr &other,
                                            const StructPtr &) {
         const float x1 = static_cast<float>(builtin_arg_number(args, 0));
@@ -9071,21 +9363,7 @@ struct GameSession::Impl {
             }
             return std::int32_t{-4};
         }
-        std::int32_t hit = -4;
-        visit_active_targets(object, self, other, [&](const InstancePtr &i) {
-            if (exclude && i == self)
-                return false;
-            const auto b = bounds(*i);
-            if (!b.valid)
-                return false;
-            if (max_x >= static_cast<float>(b.left) && min_x < static_cast<float>(b.right) &&
-                max_y >= static_cast<float>(b.top) && min_y < static_cast<float>(b.bottom)) {
-                hit = std::int32_t{i->id};
-                return true;
-            }
-            return false;
-        });
-        return hit;
+        return collision_rectangle_fallback(min_x, max_x, min_y, max_y, object, exclude, self, other);
     }
     Value builtin_fast_collision_line(std::string_view, std::span<const Value> args, const InstancePtr &self,
                                       const InstancePtr &other, const StructPtr &) {
@@ -9239,7 +9517,7 @@ struct GameSession::Impl {
         }
         const bool profile_draw_builtin = draw_builtin_category >= 0;
         const auto draw_builtin_start =
-            profile_draw_builtin ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            profile_draw_builtin ? ProfileClock::now() : ProfileClock::time_point{};
         const std::string_view draw_object_name =
             (profile_draw_builtin && self && self->object >= 0 &&
              static_cast<std::size_t>(self->object) < objects.size())
@@ -9253,7 +9531,7 @@ struct GameSession::Impl {
             std::string &slowest_details;
             int category;
             bool enabled;
-            std::chrono::steady_clock::time_point start;
+            ProfileClock::time_point start;
             std::string_view name;
             std::span<const Value> arguments;
             const std::unordered_map<int, Canvas> &surfaces;
@@ -9264,7 +9542,7 @@ struct GameSession::Impl {
             ~DrawBuiltinProfileGuard() {
                 if (enabled) {
                     const double elapsed =
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                        std::chrono::duration<double, std::milli>(ProfileClock::now() - start)
                             .count();
                     total += elapsed;
                     categories[static_cast<std::size_t>(category)] += elapsed;
@@ -9434,19 +9712,6 @@ struct GameSession::Impl {
         throw Error(ErrorKind::unsupported, "engine built-in pending: " + std::string(name));
     }
     void tick(const KeyboardState &input, const KeyboardState &edges) {
-#if REGML_DSI
-        struct ProfileClock {
-            using rep = std::int64_t;
-            using period = std::ratio<1024, BUS_CLOCK>;
-            using duration = std::chrono::duration<rep, period>;
-            using time_point = std::chrono::time_point<ProfileClock>;
-            static time_point now() noexcept {
-                return time_point(duration(static_cast<rep>(dsi_timer_ticks())));
-            }
-        };
-#else
-        using ProfileClock = std::chrono::steady_clock;
-#endif
         const auto profile_start = profile_tick_timing ? ProfileClock::now() : ProfileClock::time_point{};
         auto draw_start = ProfileClock::time_point{};
         last_logic_ms = last_draw_ms = 0;
@@ -9522,18 +9787,16 @@ struct GameSession::Impl {
             for (auto &i : snapshot) {
                 if (!i->alive || i->deactivated)
                     continue;
-                auto &cv = i->ensure_cached_vars();
-                event(i, 3, 1);
+                                event(i, 3, 1);
                 if (i->alive) {
-                    *cv.xprevious = *cv.x;
-                    *cv.yprevious = *cv.y;
+                    i->v_xprevious = i->v_x;
+                    i->v_yprevious = i->v_y;
                 }
             }
             for (auto &i : snapshot)
                 if (i->alive && !i->deactivated && i->active_alarm_mask != 0) {
-                    auto &cv = i->ensure_cached_vars();
-                    for (int a = 0; a < 12; ++a) {
-                        auto &v = *cv.alarm[static_cast<std::size_t>(a)];
+                                        for (int a = 0; a < 12; ++a) {
+                        auto &v = i->v_alarm[static_cast<std::size_t>(a)];
                         const auto timer = number(v);
                         if (timer > 0) {
                             v = std::int32_t{timer - 1};
@@ -9543,7 +9806,7 @@ struct GameSession::Impl {
                     }
                     std::uint16_t next_mask = 0;
                     for (int a = 0; a < 12; ++a)
-                        if (number(*cv.alarm[static_cast<std::size_t>(a)]) > 0)
+                        if (number(i->v_alarm[static_cast<std::size_t>(a)]) > 0)
                             next_mask |= static_cast<std::uint16_t>(1u << a);
                     i->active_alarm_mask = next_mask;
                 }
@@ -9554,13 +9817,12 @@ struct GameSession::Impl {
             }
             for (auto &i : snapshot)
                 if (i->alive && !i->deactivated) {
-                    auto &cv = i->ensure_cached_vars();
-                    auto &x_var = *cv.x;
-                    auto &y_var = *cv.y;
+                                        auto &x_var = i->v_x;
+                    auto &y_var = i->v_y;
                     const double spatial_x_before = value_number(x_var);
                     const double spatial_y_before = value_number(y_var);
-                    double h = value_number(*cv.hspeed), v = value_number(*cv.vspeed);
-                    const double friction = value_number(*cv.friction);
+                    double h = value_number(i->v_hspeed), v = value_number(i->v_vspeed);
+                    const double friction = value_number(i->v_friction);
                     bool vel_changed = false;
                     if (friction != 0 && (h != 0 || v != 0)) {
                         const double speed = (h == 0.0) ? std::fabs(v) : (v == 0.0) ? std::fabs(h) : std::sqrt(h * h + v * v);
@@ -9570,9 +9832,9 @@ struct GameSession::Impl {
                         v *= scale;
                         vel_changed = true;
                     }
-                    const double gravity = value_number(*cv.gravity);
+                    const double gravity = value_number(i->v_gravity);
                     if (gravity != 0) {
-                        const double direction = value_number(*cv.gravity_direction);
+                        const double direction = value_number(i->v_gravity_direction);
                         if (direction == 0 || direction == 360)
                             h += gravity;
                         else if (direction == 90)
@@ -9590,11 +9852,11 @@ struct GameSession::Impl {
                         vel_changed = true;
                     }
                     if (vel_changed) {
-                        *cv.hspeed = h;
-                        *cv.vspeed = v;
-                        update_polar_from_velocity(h, v, *cv.speed, *cv.direction);
+                        i->v_hspeed = h;
+                        i->v_vspeed = v;
+                        update_polar_from_velocity(h, v, i->v_speed, i->v_direction);
                     }
-                    const int path_id = number(*cv.path_index);
+                    const int path_id = number(i->v_path_index);
                     if (path_id >= 0) {
                         const auto &path = paths.at(static_cast<std::size_t>(path_id));
                         if (path.length > 0) {
@@ -9641,14 +9903,14 @@ struct GameSession::Impl {
                                     i->vars["path_speed"] = -value_number(i->var_at("path_speed"));
                                 } else {
                                     distance = std::clamp(distance, 0.0, path.length);
-                                    *cv.path_index = std::int32_t{-1};
+                                    i->v_path_index = std::int32_t{-1};
                                 }
                             }
                             const auto point = sample(distance);
                             const double dx = (point.x - before.x) * scale + continuation_x,
                                          dy = (point.y - before.y) * scale + continuation_y;
                             if (dx != 0 || dy != 0)
-                                *cv.direction =
+                                i->v_direction =
                                     std::fmod(std::atan2(-dy, dx) * 180 / 3.141592653589793 + 360, 360);
                             i->vars["path_positionprevious"] = position;
                             i->vars["path_position"] = distance / path.length;
@@ -9663,11 +9925,11 @@ struct GameSession::Impl {
                     const double next_x = value_number(x_var) + h;
                     const double next_y = value_number(y_var) + v;
                     if (h != 0)
-                        x_var = next_x;
+                        x_var = narrow_real_to_value(next_x);
                     if (v != 0)
-                        y_var = next_y;
+                        y_var = narrow_real_to_value(next_y);
                     if (next_x != spatial_x_before || next_y != spatial_y_before)
-                        update_spatial_instance(*i);
+                        spatial_grid_built = false;
                     if (objects[static_cast<std::size_t>(i->object)].has_keyboard_events) {
                         for (std::size_t k = 0; k < 256; ++k) {
                             if (held[k])
@@ -9683,10 +9945,9 @@ struct GameSession::Impl {
             allocation_stage = "outside-room checks";
             for (const auto &i : snapshot)
                 if (i->alive) {
-                    const auto &cv = i->ensure_cached_vars();
-                    const double ix = value_number(*cv.x), iy = value_number(*cv.y);
+                    const double ix = value_number(i->v_x), iy = value_number(i->v_y);
                     const bool outside =
-                        number(*cv.sprite_index) < 0
+                        number(i->v_sprite_index) < 0
                             ? (ix < 0 || ix > room_width || iy < 0 || iy > room_height)
                             : [&]() {
                                   const auto b = bounds(*i, ix, iy, true);
@@ -9739,8 +10000,7 @@ struct GameSession::Impl {
                     std::fill(tick_collision_route_stamps.begin(), tick_collision_route_stamps.end(), 0);
                     ++tick_collision_route_generation;
                 }
-                const auto &i_cv = i->ensure_cached_vars();
-                const auto route_generation = tick_collision_route_generation;
+                                const auto route_generation = tick_collision_route_generation;
                 const auto process_pair = [&](std::size_t target_index,
                                               bool use_route_cache) -> std::pair<bool, bool> {
                     const auto &j = collision_instances[target_index];
@@ -9761,14 +10021,13 @@ struct GameSession::Impl {
                     }
                     if (route.source < 0)
                         return {false, false};
-                    auto &j_cv = j->ensure_cached_vars();
-                    if (!collides(*i, value_number(*i_cv.x), value_number(*i_cv.y), *j))
+                                        if (!collides(*i, value_number(i->v_x), value_number(i->v_y), *j))
                         return {false, false};
 
-                    const double other_x = value_number(*j_cv.x);
-                    const double other_y = value_number(*j_cv.y);
-                    const double other_step_x = other_x - value_number(*j_cv.xprevious);
-                    const double other_step_y = other_y - value_number(*j_cv.yprevious);
+                    const double other_x = value_number(j->v_x);
+                    const double other_y = value_number(j->v_y);
+                    const double other_step_x = other_x - value_number(j->v_xprevious);
+                    const double other_step_y = other_y - value_number(j->v_yprevious);
                     const auto geometry_before = collision_geometry_generation;
                     {
                         struct CollisionPassGuard {
@@ -9789,15 +10048,15 @@ struct GameSession::Impl {
                         // Collision code can move `other` by the same amount it already moved
                         // this step. The collision runs after Step, so don't count that
                         // movement twice.
-                        const double pushed_x = value_number(*j_cv.x) - other_x;
-                        const double pushed_y = value_number(*j_cv.y) - other_y;
+                        const double pushed_x = value_number(j->v_x) - other_x;
+                        const double pushed_y = value_number(j->v_y) - other_y;
                         if (other_step_x != 0 && std::fabs(pushed_x - other_step_x) < 1e-9) {
-                            *j_cv.x = value_number(*j_cv.x) - other_step_x;
+                            j->v_x = value_number(j->v_x) - other_step_x;
                             geometry_changed = true;
                             target_repositioned = true;
                         }
                         if (other_step_y != 0 && std::fabs(pushed_y - other_step_y) < 1e-9) {
-                            *j_cv.y = value_number(*j_cv.y) - other_step_y;
+                            j->v_y = value_number(j->v_y) - other_step_y;
                             geometry_changed = true;
                             target_repositioned = true;
                         }
@@ -9806,6 +10065,82 @@ struct GameSession::Impl {
                         update_spatial_instance(*j);
                     if (geometry_changed)
                         collision_grid_dirty = true;
+                    return {true, geometry_changed};
+                };
+
+                const auto source_bounds = bounds(*i);
+                if (!collect_collision_candidates(source_bounds)) {
+                    for (std::size_t target_index = 0; target_index < collision_instances.size();
+                         ++target_index)
+                        process_pair(target_index, false);
+                    continue;
+                }
+
+                for (const auto target_index : collision_query_indices) {
+                    const auto [collided, geometry_changed] = process_pair(target_index, true);
+                    if (!collided)
+                        continue;
+                    if (geometry_changed) {
+                        // An event changed collision geometry. Recheck the untouched suffix
+                        // in original instance order, since the spatial snapshot is stale.
+                        for (std::size_t remaining = target_index + 1; remaining < collision_instances.size();
+                             ++remaining)
+                            process_pair(remaining, false);
+                        break;
+                    }
+                }
+            }
+            allocation_stage = "end-step events";
+            for (const auto &i : snapshot) {
+                if (!i->alive || i->deactivated)
+                    continue;
+                event(i, 3, 2);
+            }
+            allocation_stage = "particle updates";
+            if (!particle_emitters.empty()) {
+                active_particle_streams.clear();
+                active_particle_streams.reserve(particle_emitters.size());
+                for (const auto &[id, emitter] : particle_emitters)
+                    if (emitter.stream_type >= 0 && emitter.stream_count != 0)
+                        active_particle_streams.push_back({emitter.system, id, emitter.stream_type});
+                for (const auto &stream : active_particle_streams) {
+                    const auto emitter = particle_emitters.find(stream[1]);
+                    if (emitter != particle_emitters.end())
+                        emit_particles(stream[0], stream[1], stream[2], emitter->second.stream_count);
+                }
+            }
+            if (!particle_systems.empty()) {
+                automatic_particle_systems.clear();
+                automatic_particle_systems.reserve(particle_systems.size());
+                for (const auto &[id, system] : particle_systems)
+                    if (system.automatic_update)
+                        automatic_particle_systems.push_back(id);
+                for (const int id : automatic_particle_systems) {
+                    const std::array<Value, 1> update_args{std::int32_t{id}};
+                    call("part_system_update", update_args, {}, {});
+                }
+            }
+            allocation_stage = "delayed callbacks";
+            if (!delayed_calls.empty()) {
+                const std::size_t completed_frame = frame + 1;
+                due_callbacks.clear();
+                for (const auto &timer : delayed_calls)
+                    if (timer.due_frame <= completed_frame)
+                        due_callbacks.push_back(timer.id);
+                for (const int timer_id : due_callbacks) {
+                    const auto found =
+                        std::find_if(delayed_calls.begin(), delayed_calls.end(),
+                                     [timer_id](const DelayedCall &timer) { return timer.id == timer_id; });
+                    if (found == delayed_calls.end())
+                        continue;
+                    const auto timer = *found;
+                    if (found->loop)
+                        found->due_frame += found->period_frames;
+                    else
+                        delayed_calls.erase(found);
+                    if (const auto function = value_get_if<FunctionReference>(&timer.callback))
+                        invoke_function(function->symbol_id, std::span<const Value>{}, timer.self, timer.other,
+                                        timer.struct_self);
                     else if (const auto callable = value_get_if<CallablePtr>(&timer.callback);
                              callable && *callable && (*callable)->invoke)
                         (*callable)->invoke(std::span<const Value>{},
@@ -9824,8 +10159,7 @@ struct GameSession::Impl {
                         tracked = find_first_alive_exact_object(target);
                     if (tracked) {
                         const auto &room = rooms.at(static_cast<std::size_t>(current_room));
-                        const auto &tracked_cv = tracked->ensure_cached_vars();
-                        auto follow = [&](const char *view_key, const char *speed_key,
+                                                auto follow = [&](const char *view_key, const char *speed_key,
                                           const Value *pos_val, double extent, double border,
                                           double room_extent) {
                             double origin = value_number(engine.at(view_key));
@@ -9849,9 +10183,9 @@ struct GameSession::Impl {
                             origin = std::clamp(origin, 0.0, maximum);
                             engine[view_key] = origin;
                         };
-                        follow("view_xview[0]", "view_hspeed[0]", tracked_cv.x, vw,
+                        follow("view_xview[0]", "view_hspeed[0]", &tracked->v_x, vw,
                                value_number(engine.at("view_hborder[0]")), room.width);
-                        follow("view_yview[0]", "view_vspeed[0]", tracked_cv.y, vh,
+                        follow("view_yview[0]", "view_vspeed[0]", &tracked->v_y, vh,
                                value_number(engine.at("view_vborder[0]")), room.height);
                     }
                 }
@@ -9914,7 +10248,7 @@ struct GameSession::Impl {
             auto &room = rooms.at(static_cast<std::size_t>(current_room));
             for (const auto &i : snapshot)
                 i->frame_visible =
-                    i->alive && !i->deactivated && number(*i->ensure_cached_vars().visible) != 0;
+                    i->alive && !i->deactivated && number(i->v_visible) != 0;
             allocation_stage = "pre-draw events";
             for (const auto &i : snapshot)
                 if (i->alive && !i->deactivated && i->frame_visible)
@@ -10215,14 +10549,13 @@ struct GameSession::Impl {
             std::size_t particle_visual = 0;
             allocation_stage = "draw-list allocation";
             auto instance_draw_depth = [&](const InstancePtr &instance) {
-                const auto &cv = instance->ensure_cached_vars();
-                if (!instance->manual_depth) {
-                    const int layer_id = number(*cv.layer);
+                                if (!instance->manual_depth && !room.layers.empty()) {
+                    const int layer_id = number(instance->v_layer);
                     if (const auto layer = room.layer_indices.find(layer_id);
                         layer != room.layer_indices.end())
                         return static_cast<double>(room.layers[layer->second].depth);
                 }
-                return value_number(*cv.depth);
+                return value_number(instance->v_depth);
             };
             bool rebuild_draw_order = draw_entries.size() != snapshot.size();
             bool resort_draw_order = false;
@@ -10334,12 +10667,14 @@ struct GameSession::Impl {
             for (auto &entry : draw_entries) {
                 const auto &i = snapshot[entry.order];
                 if (i->alive && !i->deactivated && i->frame_visible) {
-                    auto &cv = i->ensure_cached_vars();
-                    const int previous_shader = active_shader;
-                    const auto layer_id = static_cast<int>(number(*cv.layer));
-                    const auto layer = room.layer_indices.find(layer_id);
-                    const RoomLayer *draw_layer =
-                        layer == room.layer_indices.end() ? nullptr : &room.layers[layer->second];
+                                        const int previous_shader = active_shader;
+                    const RoomLayer *draw_layer = nullptr;
+                    if (!room.layers.empty()) {
+                        const auto layer_id = static_cast<int>(number(i->v_layer));
+                        const auto layer = room.layer_indices.find(layer_id);
+                        if (layer != room.layer_indices.end())
+                            draw_layer = &room.layers[layer->second];
+                    }
                     const bool apply_layer_shader = draw_layer && draw_layer->shader >= 0;
                     if (apply_layer_shader) {
                         active_shader = draw_layer->shader;
@@ -10355,26 +10690,26 @@ struct GameSession::Impl {
                     if (objects[static_cast<std::size_t>(i->object)].draw_owner >= 0) {
                         allocation_stage = "instance draw event";
                         event(i, event_draw, event_draw_normal);
-                        animated_sprite = number(*cv.sprite_index);
-                        old_index = value_number(*cv.image_index);
+                        animated_sprite = number(i->v_sprite_index);
+                        old_index = value_number(i->v_image_index);
                     } else {
-                        animated_sprite = number(*cv.sprite_index);
-                        old_index = value_number(*cv.image_index);
+                        animated_sprite = number(i->v_sprite_index);
+                        old_index = value_number(i->v_image_index);
                         allocation_stage = "instance auto draw_sprite";
                         if (animated_sprite >= 0)
                             assets.draw_sprite(bg_canvas, animated_sprite, old_index,
-                                               value_number(*cv.x) +
+                                               value_number(i->v_x) +
                                                    (draw_layer ? draw_layer->x - draw_layer->origin_x : 0),
-                                               value_number(*cv.y) +
+                                               value_number(i->v_y) +
                                                    (draw_layer ? draw_layer->y - draw_layer->origin_y : 0),
-                                               value_number(*cv.image_xscale),
-                                               value_number(*cv.image_yscale),
-                                               value_number(*cv.image_angle),
-                                               static_cast<unsigned>(uint32_number(*cv.image_blend)),
-                                               value_number(*cv.image_alpha));
+                                               value_number(i->v_image_xscale),
+                                               value_number(i->v_image_yscale),
+                                               value_number(i->v_image_angle),
+                                               static_cast<unsigned>(uint32_number(i->v_image_blend)),
+                                               value_number(i->v_image_alpha));
                     }
                     const int animated_object = i->object;
-                    const double image_speed = value_number(*cv.image_speed);
+                    const double image_speed = value_number(i->v_image_speed);
                     if (animated_sprite >= 0 && image_speed != 0) {
                         const auto frame_count = assets.sprite(animated_sprite).frames.size();
                         if (frame_count) {
@@ -10383,13 +10718,13 @@ struct GameSession::Impl {
                             const bool ended =
                                 (image_speed > 0 && old_index < count && next_index >= count) ||
                                 (image_speed < 0 && old_index >= 0 && next_index < 0);
-                            *cv.image_index = next_index;
+                            i->v_image_index = next_index;
                             if (ended)
                                 event(i, 7, 7);
                             if (i->alive && i->object == animated_object &&
-                                number(*cv.sprite_index) == animated_sprite &&
-                                value_number(*cv.image_index) == next_index)
-                                *cv.image_index =
+                                number(i->v_sprite_index) == animated_sprite &&
+                                value_number(i->v_image_index) == next_index)
+                                i->v_image_index =
                                     std::fmod(std::fmod(next_index, count) + count, count);
                         }
                     }
@@ -10567,6 +10902,7 @@ struct GameSession::Impl {
 #if REGML_WII || REGML_DSI
             linked.release_programs();
             assets.evict_cpu_caches();
+            if (!load_chunks.empty())
             std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
 #if REGML_DSI
             if (++oom_skip_streak <= 4) {

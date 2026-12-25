@@ -580,7 +580,7 @@ void LinkedPackage::release_programs(std::span<const std::size_t> active_program
         return;
 #if REGML_WII || REGML_DSI || REGML_LOW_MEMORY
 #if REGML_DSI
-    constexpr std::size_t retained_program_limit = 4 * 1024 * 1024;
+    constexpr std::size_t retained_program_limit = 1024 * 1024;
 #else
     constexpr std::size_t retained_program_limit = 1024 * 1024;
 #endif

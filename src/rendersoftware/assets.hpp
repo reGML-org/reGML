@@ -251,6 +251,8 @@ class GameAssets {
         mutable std::int8_t alpha_mode = -1;
         mutable std::int8_t solid_mode = -1;
         mutable std::uint32_t solid_rgba = 0;
+        mutable std::uint64_t cached_key = 0;
+        mutable std::uint32_t cached_key_gen = 0;
     };
     struct RegionEntry {
         std::uint32_t pointer = 0;

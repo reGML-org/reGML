@@ -168,6 +168,9 @@ class Value {
         if (needs_rc()) [[unlikely]]
             release();
     }
+#if REGML_DSI
+    [[gnu::always_inline]]
+#endif
     Value &operator=(const Value &other) noexcept {
         if (this != &other) {
             if (other.needs_rc()) [[unlikely]]
@@ -178,6 +181,9 @@ class Value {
         }
         return *this;
     }
+#if REGML_DSI
+    [[gnu::always_inline]]
+#endif
     Value &operator=(Value &&other) noexcept {
         if (this != &other) {
             if (needs_rc()) [[unlikely]]
@@ -235,6 +241,9 @@ class Value {
         return PackageString{
             reinterpret_cast<const PkgStringBox *>(static_cast<std::uintptr_t>(bits_ & kPayloadMask))->value};
     }
+#if REGML_DSI
+    [[gnu::always_inline]]
+#endif
     [[nodiscard]] std::string_view as_string_view() const noexcept {
         if (is_heap_string())
             return as_heap_string();
@@ -443,6 +452,8 @@ struct ArrayValue {
         }
     } elements;
     FlatMap<std::int32_t, std::int32_t> row_lengths;
+    std::int32_t row0_length = 0;
+    [[nodiscard]] std::size_t ref_count() const noexcept { return references_; }
 
   private:
     friend class ArrayPtr;

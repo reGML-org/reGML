@@ -327,7 +327,7 @@ struct DsiAudioOutput::Impl {
             return;
         auto &audio = session.dsi_audio();
         const auto now = dsi_timer_ticks();
-        audio.dsi_advance(static_cast<double>(now - last_tick) / kTicksPerSecond);
+        const double elapsed = static_cast<double>(now - last_tick) / kTicksPerSecond;
         last_tick = now;
         audio.dsi_voices(voices);
         for (auto &[id, voice] : hw)
@@ -398,6 +398,9 @@ struct DsiAudioOutput::Impl {
                 kill(id, voice);
             it = hw.erase(it);
         }
+        // Advance after starting new voices so one-shots shorter than one frame (e.g. 23 ms
+        // menu squeaks) aren't erased before ARM7 ever sees them.
+        audio.dsi_advance(elapsed);
     }
 };
 

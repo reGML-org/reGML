@@ -795,6 +795,9 @@ std::vector<std::uint8_t> demo_bytecode() {
             bytes.push_back(static_cast<std::uint8_t>(word >> shift));
     return bytes;
 }
+#if REGML_DSI
+[[gnu::section(".itcm"), gnu::target("arm")]]
+#endif
 void Value::retain() const noexcept {
     const auto addr = static_cast<std::uintptr_t>(bits_ & kPayloadMask);
     if (!addr)
@@ -808,6 +811,9 @@ void Value::retain() const noexcept {
     default: break;
     }
 }
+#if REGML_DSI
+[[gnu::section(".itcm"), gnu::target("arm")]]
+#endif
 void Value::release() noexcept {
     const auto addr = static_cast<std::uintptr_t>(bits_ & kPayloadMask);
     if (!addr)

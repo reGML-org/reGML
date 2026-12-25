@@ -1,9 +1,11 @@
 #include "interpreter.hpp"
+#include "flat_map.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <memory>
 #include <sstream>
 namespace regml {
 namespace {
@@ -93,8 +95,13 @@ const ProgramBindingsCache *resolve_program_bindings(const Program &program,
                                                      const VmBindings *bindings) {
     if (!bindings)
         return nullptr;
-    thread_local std::unordered_map<const Program *, ProgramBindingsCache> cache;
-    auto &entry = cache[&program];
+    // Store unique_ptr so ProgramBindingsCache pointers stay valid if execute()
+    // is re-entered recursively via call_builtin and the FlatMap rehashes.
+    thread_local FlatMap<const Program *, std::unique_ptr<ProgramBindingsCache>> cache;
+    auto &slot = cache[&program];
+    if (!slot)
+        slot = std::make_unique<ProgramBindingsCache>();
+    auto &entry = *slot;
     if (entry.bindings == bindings && entry.vars.size() == program.instructions.size() &&
         entry.var_count == bindings->variables.size() && entry.func_count == bindings->functions.size() &&
         entry.str_count == bindings->strings.size()) {
@@ -168,28 +175,38 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
     PooledValueVector stack_guard(std::min(options.max_stack_values, std::size_t{64}));
     auto &stack = stack_guard.vec;
     const ProgramBindingsCache *pb_cache = resolve_program_bindings(program, context.bindings);
+    const VariableBinding *const *pb_vars = pb_cache ? pb_cache->vars.data() : nullptr;
+    const std::string *const *pb_funcs = pb_cache ? pb_cache->funcs.data() : nullptr;
+    const std::string *const *pb_strs = pb_cache ? pb_cache->strs.data() : nullptr;
+    const std::uint32_t *pb_branch_targets = pb_cache ? pb_cache->branch_targets.data() : nullptr;
     if (context.locals.empty() && pb_cache && pb_cache->local_var_ops > 0)
         context.locals.reserve(std::min<std::size_t>(pb_cache->local_var_ops, 64));
-    PooledPtrVector val_ptrs_guard(program.instructions.size());
-    auto &val_ptrs = val_ptrs_guard.vec;
+    const Instruction *const instructions = program.instructions.data();
+    const std::size_t instruction_count = program.instructions.size();
+    const std::size_t byte_length = program.byte_length;
+    const std::size_t origin = program.origin;
+    PooledPtrVector val_ptrs_guard(instruction_count);
+    Value **const val_ptr_data = val_ptrs_guard.vec.data();
     VariableStore *cached_self = context.self;
-    std::size_t cached_self_size = cached_self ? cached_self->size() : 0;
-    std::size_t cached_global_size = context.globals ? context.globals->size() : 0;
+    std::uint32_t cached_local_gen = context.locals.generation();
+    std::uint32_t cached_self_gen = cached_self ? cached_self->generation() : 0;
+    std::uint32_t cached_global_gen = context.globals ? context.globals->generation() : 0;
     std::size_t pc = 0;
     std::size_t instruction_index = 0;
-    if (pc != program.byte_length) {
+    if (pc != byte_length) {
         const auto entry = program.instruction_at(pc);
-        if (!entry || *entry >= program.instructions.size())
-            throw Error(ErrorKind::vm, "program counter is not an instruction boundary", program.origin + pc);
+        if (!entry || *entry >= instruction_count)
+            throw Error(ErrorKind::vm, "program counter is not an instruction boundary", origin + pc);
         instruction_index = *entry;
     }
-    while (pc != program.byte_length) {
-        const auto &ins = program.instructions[instruction_index];
-        const auto absolute = program.origin + pc;
-        if (result.instructions_executed >= options.instruction_budget)
+    while (pc != byte_length) {
+        const auto &ins = instructions[instruction_index];
+        const auto op = ins.opcode();
+        const auto absolute = origin + pc;
+        if (result.instructions_executed >= options.instruction_budget) [[unlikely]]
             throw Error(ErrorKind::vm, "instruction budget exhausted", absolute);
         ++result.instructions_executed;
-        if (options.trace)
+        if (options.trace) [[unlikely]]
             options.trace(ins, stack);
         auto push = [&](auto &&value) {
             if (stack.size() >= options.max_stack_values)
@@ -239,8 +256,8 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
             throw Error(ErrorKind::vm, "variable scope is unavailable", absolute);
         };
         auto variable_binding = [&]() -> const VariableBinding & {
-            if (pb_cache) {
-                if (const auto *b = pb_cache->vars[instruction_index])
+            if (pb_vars) {
+                if (const auto *b = pb_vars[instruction_index])
                     return *b;
             } else if (context.bindings) {
                 const auto it = context.bindings->variables.find(ins.offset);
@@ -251,32 +268,47 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
         };
         auto try_cached_var = [&](const VariableBinding &binding) -> Value * {
             if (binding.scope == VariableScope::local) {
-                return val_ptrs[instruction_index];
+                if (context.locals.generation() != cached_local_gen)
+                    return nullptr;
+                return val_ptr_data[instruction_index];
             }
             if (binding.scope == VariableScope::self) {
-                if (context.self != cached_self || !context.self || context.self->size() < cached_self_size)
+                if (context.self != cached_self || !context.self || context.self->generation() != cached_self_gen)
                     return nullptr;
-                return val_ptrs[instruction_index];
+                return val_ptr_data[instruction_index];
             }
-            if (!context.globals || context.globals->size() < cached_global_size)
+            if (!context.globals || context.globals->generation() != cached_global_gen)
                 return nullptr;
-            return val_ptrs[instruction_index];
+            return val_ptr_data[instruction_index];
         };
         auto store_cached_var = [&](const VariableBinding &binding, Value *ptr) noexcept {
             if (binding.scope == VariableScope::local) {
-                val_ptrs[instruction_index] = ptr;
+                const auto gen = context.locals.generation();
+                if (gen != cached_local_gen) {
+                    std::fill_n(val_ptr_data, instruction_count, nullptr);
+                    cached_local_gen = gen;
+                }
+                val_ptr_data[instruction_index] = ptr;
             } else if (binding.scope == VariableScope::self) {
                 if (context.self == cached_self && context.self) {
-                    cached_self_size = context.self->size();
-                    val_ptrs[instruction_index] = ptr;
+                    const auto gen = context.self->generation();
+                    if (gen != cached_self_gen) {
+                        std::fill_n(val_ptr_data, instruction_count, nullptr);
+                        cached_self_gen = gen;
+                    }
+                    val_ptr_data[instruction_index] = ptr;
                 }
             } else if (context.globals) {
-                cached_global_size = context.globals->size();
-                val_ptrs[instruction_index] = ptr;
+                const auto gen = context.globals->generation();
+                if (gen != cached_global_gen) {
+                    std::fill_n(val_ptr_data, instruction_count, nullptr);
+                    cached_global_gen = gen;
+                }
+                val_ptr_data[instruction_index] = ptr;
             }
         };
         std::size_t next = pc + ins.size;
-        switch (ins.opcode()) {
+        switch (op) {
         case Opcode::push_i:
         case Opcode::push:
         case Opcode::push_local:
@@ -295,7 +327,7 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                 store_cached_var(binding, &found_value->second);
                 push(found_value->second);
             } else if (ins.type1 == DataType::string && ins.has_reference() && context.bindings) {
-                const std::string *str_ptr = pb_cache ? pb_cache->strs[instruction_index] : nullptr;
+                const std::string *str_ptr = pb_strs ? pb_strs[instruction_index] : nullptr;
                 if (!str_ptr) {
                     const auto string = context.bindings->strings.find(ins.reference_value());
                     if (string == context.bindings->strings.end())
@@ -329,7 +361,7 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
         case Opcode::call: {
             if (!context.bindings || !context.call_builtin)
                 throw Error(ErrorKind::unsupported, "call has no built-in host", absolute);
-            const std::string *func_name = pb_cache ? pb_cache->funcs[instruction_index] : nullptr;
+            const std::string *func_name = pb_funcs ? pb_funcs[instruction_index] : nullptr;
             if (!func_name) {
                 const auto function = context.bindings->functions.find(ins.offset);
                 if (function == context.bindings->functions.end())
@@ -395,9 +427,10 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
         case Opcode::cmp: {
             const auto right = pop();
             const auto left = pop();
-            if (ins.opcode() == Opcode::add && value_is_string(left) && value_is_string(right)) {
+            const auto t2 = ins.type2();
+            if (op == Opcode::add && value_is_string(left) && value_is_string(right)) {
                 check_type(right, ins.type1);
-                check_type(left, ins.type2());
+                check_type(left, t2);
                 const auto a = value_string_view(left);
                 const auto b = value_string_view(right);
                 if (a.size() > 1'048'576 || b.size() > 1'048'576 - a.size())
@@ -408,11 +441,11 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                 push(std::move(result));
                 break;
             }
-            if (ins.type1 == DataType::variable || ins.type2() == DataType::variable) {
+            if (ins.type1 == DataType::variable || t2 == DataType::variable) {
                 check_type(right, ins.type1);
-                check_type(left, ins.type2());
-                if (ins.opcode() == Opcode::cmp && (value_holds<std::monostate>(left) ||
-                                                    value_holds<std::monostate>(right))) {
+                check_type(left, t2);
+                if (op == Opcode::cmp && (value_holds<std::monostate>(left) ||
+                                          value_holds<std::monostate>(right))) {
                     const bool equal = value_holds<std::monostate>(left) &&
                                        value_holds<std::monostate>(right);
                     if (ins.comparison() == 3)
@@ -423,7 +456,7 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                         push(false);
                     break;
                 }
-                if (ins.opcode() == Opcode::cmp && (value_is_string(left) || value_is_string(right))) {
+                if (op == Opcode::cmp && (value_is_string(left) || value_is_string(right))) {
                     if (value_is_string(left) && value_is_string(right)) {
                         const auto a = value_string_view(left);
                         const auto b = value_string_view(right);
@@ -480,7 +513,7 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                     value_holds<std::int32_t>(right)) {
                     const auto a = value_get<std::int32_t>(left);
                     const auto b = value_get<std::int32_t>(right);
-                    if (ins.opcode() == Opcode::cmp) {
+                    if (op == Opcode::cmp) {
                         bool res = false;
                         switch (ins.comparison()) {
                         case 1: res = a < b; break;
@@ -494,12 +527,12 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                         push(res);
                         break;
                     }
-                    if (ins.opcode() == Opcode::add || ins.opcode() == Opcode::sub ||
-                        ins.opcode() == Opcode::mul) {
+                    if (op == Opcode::add || op == Opcode::sub ||
+                        op == Opcode::mul) {
                         const std::int64_t r64 =
-                            ins.opcode() == Opcode::add
+                            op == Opcode::add
                                 ? static_cast<std::int64_t>(a) + static_cast<std::int64_t>(b)
-                                : ins.opcode() == Opcode::sub
+                                : op == Opcode::sub
                                       ? static_cast<std::int64_t>(a) - static_cast<std::int64_t>(b)
                                       : static_cast<std::int64_t>(a) * static_cast<std::int64_t>(b);
                         if (r64 >= std::numeric_limits<std::int32_t>::min() &&
@@ -512,13 +545,13 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                 }
                 const auto a = value_number(left);
                 const auto b = value_number(right);
-                if (ins.opcode() == Opcode::cmp)
+                if (op == Opcode::cmp)
                     push(compare(a, b, ins.comparison(), absolute));
-                else if (ins.opcode() == Opcode::add)
+                else if (op == Opcode::add)
                     push(a + b);
-                else if (ins.opcode() == Opcode::sub)
+                else if (op == Opcode::sub)
                     push(a - b);
-                else if (ins.opcode() == Opcode::mul)
+                else if (op == Opcode::mul)
                     push(a * b);
                 else {
                     if (b == 0)
@@ -528,15 +561,15 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                 }
                 break;
             }
-            if (ins.type1 != ins.type2())
+            if (ins.type1 != t2)
                 throw Error(ErrorKind::unsupported, "mixed arithmetic operand types are not implemented",
                             absolute);
             check_type(right, ins.type1);
-            check_type(left, ins.type2());
+            check_type(left, t2);
             if (ins.type1 == DataType::int32) {
                 const auto a = static_cast<std::int64_t>(value_get<std::int32_t>(left));
                 const auto b = static_cast<std::int64_t>(value_get<std::int32_t>(right));
-                if (ins.opcode() == Opcode::cmp) {
+                if (op == Opcode::cmp) {
                     bool res = false;
                     switch (ins.comparison()) {
                     case 1: res = a < b; break;
@@ -548,11 +581,11 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                     default: throw Error(ErrorKind::malformed, "unknown comparison kind", absolute);
                     }
                     push(res);
-                } else if (ins.opcode() == Opcode::add)
+                } else if (op == Opcode::add)
                     push(narrow(a + b));
-                else if (ins.opcode() == Opcode::sub)
+                else if (op == Opcode::sub)
                     push(narrow(a - b));
-                else if (ins.opcode() == Opcode::mul)
+                else if (op == Opcode::mul)
                     push(narrow(a * b));
                 else
                     throw Error(ErrorKind::unsupported,
@@ -564,13 +597,13 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                     push(ins.type1 == DataType::float32 ? static_cast<double>(static_cast<float>(value))
                                                         : value);
                 };
-                if (ins.opcode() == Opcode::cmp)
+                if (op == Opcode::cmp)
                     push(compare(a, b, ins.comparison(), absolute));
-                else if (ins.opcode() == Opcode::add)
+                else if (op == Opcode::add)
                     push_real(a + b);
-                else if (ins.opcode() == Opcode::sub)
+                else if (op == Opcode::sub)
                     push_real(a - b);
-                else if (ins.opcode() == Opcode::mul)
+                else if (op == Opcode::mul)
                     push_real(a * b);
                 else {
                     if (b == 0)
@@ -632,20 +665,20 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
         case Opcode::branch_true:
         case Opcode::branch_false: {
             bool take = true;
-            if (ins.opcode() != Opcode::branch) {
+            if (op != Opcode::branch) {
                 if (stack.empty())
                     throw Error(ErrorKind::vm, "operand stack underflow", absolute);
                 take = truth(stack.back());
                 stack.pop_back();
-                if (ins.opcode() == Opcode::branch_false)
+                if (op == Opcode::branch_false)
                     take = !take;
             }
             if (take) {
                 if (!ins.has_branch_target())
                     throw Error(ErrorKind::vm, "branch has no decoded target", absolute);
                 next = ins.branch_target_value();
-                if (pb_cache) {
-                    const auto target_idx = pb_cache->branch_targets[instruction_index];
+                if (pb_branch_targets) {
+                    const auto target_idx = pb_branch_targets[instruction_index];
                     if (target_idx != std::numeric_limits<std::uint32_t>::max()) {
                         instruction_index = target_idx;
                         pc = next;
@@ -665,23 +698,23 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
             return result;
         default:
             throw Error(ErrorKind::unsupported,
-                        std::string(opcode_name(ins.opcode())) +
+                        std::string(opcode_name(op)) +
                             " is decoded but not executable by the numeric VM",
                         absolute);
         }
         if (next == pc + ins.size) {
-            if (next != program.byte_length) {
+            if (next != byte_length) {
                 ++instruction_index;
-                if (instruction_index >= program.instructions.size() ||
-                    program.instructions[instruction_index].offset != next)
+                if (instruction_index >= instruction_count ||
+                    instructions[instruction_index].offset != next)
                     throw Error(ErrorKind::vm, "program counter is not an instruction boundary",
-                                program.origin + next);
+                                origin + next);
             }
-        } else if (next != program.byte_length) {
+        } else if (next != byte_length) {
             const auto target = program.instruction_at(next);
-            if (!target || *target >= program.instructions.size())
+            if (!target || *target >= instruction_count)
                 throw Error(ErrorKind::vm, "program counter is not an instruction boundary",
-                            program.origin + next);
+                            origin + next);
             instruction_index = *target;
         }
         pc = next;
@@ -761,5 +794,56 @@ std::vector<std::uint8_t> demo_bytecode() {
         for (unsigned shift = 0; shift < 32; shift += 8)
             bytes.push_back(static_cast<std::uint8_t>(word >> shift));
     return bytes;
+}
+void Value::retain() const noexcept {
+    const auto addr = static_cast<std::uintptr_t>(bits_ & kPayloadMask);
+    if (!addr)
+        return;
+    switch (tag()) {
+    case kTagString: ++reinterpret_cast<HeapString *>(addr)->references; break;
+    case kTagPkgString: ++reinterpret_cast<PkgStringBox *>(addr)->references; break;
+    case kTagArray: ++reinterpret_cast<ArrayValue *>(addr)->references_; break;
+    case kTagCallable: ++reinterpret_cast<CallableValue *>(addr)->references; break;
+    case kTagStruct: ++reinterpret_cast<StructValue *>(addr)->references; break;
+    default: break;
+    }
+}
+void Value::release() noexcept {
+    const auto addr = static_cast<std::uintptr_t>(bits_ & kPayloadMask);
+    if (!addr)
+        return;
+    switch (tag()) {
+    case kTagString: {
+        auto *p = reinterpret_cast<HeapString *>(addr);
+        if (--p->references == 0)
+            delete p;
+        break;
+    }
+    case kTagPkgString: {
+        auto *p = reinterpret_cast<PkgStringBox *>(addr);
+        if (--p->references == 0)
+            delete p;
+        break;
+    }
+    case kTagArray: {
+        auto *p = reinterpret_cast<ArrayValue *>(addr);
+        if (--p->references_ == 0)
+            delete p;
+        break;
+    }
+    case kTagCallable: {
+        auto *p = reinterpret_cast<CallableValue *>(addr);
+        if (--p->references == 0)
+            delete p;
+        break;
+    }
+    case kTagStruct: {
+        auto *p = reinterpret_cast<StructValue *>(addr);
+        if (--p->references == 0)
+            delete p;
+        break;
+    }
+    default: break;
+    }
 }
 } // namespace regml

@@ -103,7 +103,11 @@ int main(int argc, char **argv) {
     if (isDSiMode()) {
         setCpuClock(true);
     }
-    consoleDemoInit();
+    // Keep the sub-screen debug console in 32 KB Bank H so all four 128 KB banks
+    // (A+B+C+D = 512 KB) stay available for 3D textures.
+    videoSetModeSub(MODE_0_2D);
+    vramSetBankH(VRAM_H_SUB_BG);
+    consoleInit(nullptr, 0, BgType_Text4bpp, BgSize_T_256x256, 15, 0, false, true);
     std::printf("reGML %.*s DSi\n", static_cast<int>(regml::version.size()), regml::version.data());
     std::printf("Mode: %s (%s)\n",
                 isDSiMode() ? "DSi (TWL 16MB)" : "DS (NTR 4MB)",

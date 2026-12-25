@@ -30,6 +30,9 @@
 #if REGML_DSI
 #include "platform/dsi/gpu.hpp"
 #include <nds.h>
+namespace regml {
+std::uint64_t dsi_timer_ticks() noexcept;
+}
 #endif
 #include <algorithm>
 #include <atomic>
@@ -48,6 +51,7 @@
 #include <queue>
 #include <random>
 #include <sstream>
+#include "flat_map.hpp"
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -65,21 +69,115 @@ namespace {
 
 
 template <class Map, class Key> auto heterogeneous_find(Map &map, const Key &key) {
-    const auto bucket_count = map.bucket_count();
-    if (bucket_count == 0)
+    if constexpr (std::is_same_v<std::decay_t<Map>,
+                                 FlatMap<typename Map::key_type, typename Map::mapped_type,
+                                         typename Map::hasher, typename Map::key_equal>>) {
+        return map.find(key);
+    } else {
+        const auto bucket_count = map.bucket_count();
+        if (bucket_count == 0)
+            return map.end();
+        const auto bucket = map.hash_function()(key) % bucket_count;
+        for (auto local = map.begin(bucket); local != map.end(bucket); ++local) {
+            if (map.key_eq()(local->first, key))
+                return map.find(local->first);
+        }
         return map.end();
-    const auto bucket = map.hash_function()(key) % bucket_count;
-    for (auto local = map.begin(bucket); local != map.end(bucket); ++local) {
-        if (map.key_eq()(local->first, key))
-            return map.find(local->first);
     }
-    return map.end();
 }
 
 bool has_device_prefix(std::string_view path) noexcept {
     const auto colon = path.find(':');
     const auto separator = path.find_first_of("/\\");
     return colon != std::string_view::npos && (separator == std::string_view::npos || colon < separator);
+}
+
+[[nodiscard]] inline Value narrow_real_to_value(double d) noexcept {
+    if (std::isfinite(d) && !std::signbit(d) && d >= -2147483648.0 && d <= 2147483647.0) {
+        const auto i = static_cast<std::int32_t>(d);
+        if (static_cast<double>(i) == d)
+            return Value{i};
+    }
+    return Value{d};
+}
+
+[[nodiscard]] inline Value narrow_i64_to_value(std::int64_t v) noexcept {
+    if (v >= std::numeric_limits<std::int32_t>::min() &&
+        v <= std::numeric_limits<std::int32_t>::max())
+        return Value{static_cast<std::int32_t>(v)};
+    return Value{static_cast<double>(v)};
+}
+
+[[nodiscard]] inline std::int32_t fast_i32_div_trunc(std::int32_t a, std::int32_t b) noexcept {
+#if REGML_DSI
+    return div32(a, b);
+#else
+    return a / b;
+#endif
+}
+
+[[nodiscard]] inline std::int32_t fast_i32_mod_trunc(std::int32_t a, std::int32_t b) noexcept {
+#if REGML_DSI
+    return mod32(a, b);
+#else
+    return a % b;
+#endif
+}
+
+[[nodiscard]] inline bool fast_i32_arith(Opcode op, std::int32_t ia, std::int32_t ib, Value &out) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    std::int32_t res = 0;
+    if (op == Opcode::add) {
+        if (!__builtin_add_overflow(ia, ib, &res)) {
+            out = res;
+            return true;
+        }
+        return false;
+    }
+    if (op == Opcode::sub) {
+        if (!__builtin_sub_overflow(ia, ib, &res)) {
+            out = res;
+            return true;
+        }
+        return false;
+    }
+    if (op == Opcode::mul) {
+        if (!__builtin_mul_overflow(ia, ib, &res)) {
+            out = res;
+            return true;
+        }
+        return false;
+    }
+#else
+    if (op == Opcode::add || op == Opcode::sub || op == Opcode::mul) {
+        const std::int64_t a = ia, b = ib;
+        const std::int64_t r = (op == Opcode::add) ? (a + b) : (op == Opcode::sub) ? (a - b) : (a * b);
+        if (r >= std::numeric_limits<std::int32_t>::min() &&
+            r <= std::numeric_limits<std::int32_t>::max()) {
+            out = static_cast<std::int32_t>(r);
+            return true;
+        }
+        return false;
+    }
+#endif
+    if (ib == 0 || (ia == std::numeric_limits<std::int32_t>::min() && ib == -1))
+        return false;
+    if (op == Opcode::rem) {
+        out = fast_i32_div_trunc(ia, ib);
+        return true;
+    }
+    if (op == Opcode::mod) {
+        out = fast_i32_mod_trunc(ia, ib);
+        return true;
+    }
+    if (op == Opcode::div) {
+        const std::int32_t q = fast_i32_div_trunc(ia, ib);
+        if (q * ib == ia) {
+            out = q;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool is_absolute_or_device_path(const std::filesystem::path &path, std::string_view raw) {
@@ -295,6 +393,11 @@ struct Tile {
     mutable std::uint32_t layer_global_cache_version = 0;
     mutable std::int32_t layer_cache_index = -2;
     mutable float cache_x = 0, cache_y = 0, cache_w = 0, cache_h = 0;
+    mutable std::int32_t cache_ix = 0, cache_iy = 0, cache_iw = 0, cache_ih = 0;
+    mutable bool cache_int_valid = false;
+#if REGML_DSI
+    mutable GameAssets::DsiTileCache dsi_cache{};
+#endif
 };
 struct Room {
     std::size_t source_offset = 0;
@@ -306,7 +409,7 @@ struct Room {
     unsigned color = 0;
     std::vector<Placement> instances;
     std::vector<RoomLayer> layers;
-    std::unordered_map<int, std::size_t> layer_indices;
+    FlatMap<int, std::size_t> layer_indices;
     VariableStore views;
     std::vector<Background> backgrounds;
     std::vector<Tile> tiles;
@@ -810,7 +913,7 @@ std::vector<std::uint8_t> gif_lzw(std::span<const std::uint8_t> indices) {
         }
     };
     constexpr std::uint16_t clear_code = 256, end_code = 257;
-    std::unordered_map<std::uint32_t, std::uint16_t> dictionary;
+    FlatMap<std::uint32_t, std::uint16_t> dictionary;
     dictionary.reserve(260);
     std::uint16_t next_code = 258;
     write_code(clear_code);
@@ -949,13 +1052,13 @@ struct GameSession::Impl {
     };
     std::vector<ShaderResource> shaders;
     std::vector<AnimationCurve> animation_curves;
-    std::unordered_map<std::string, int> shader_uniform_ids;
-    std::unordered_map<int, ShaderUniform> shader_uniforms;
+    FlatMap<std::string, int> shader_uniform_ids;
+    FlatMap<int, ShaderUniform> shader_uniforms;
     int next_shader_uniform = 1;
     std::map<std::pair<int, int>, int> sprite_texture_ids;
-    std::unordered_map<int, std::pair<int, int>> sprite_textures;
-    std::unordered_map<int, int> surface_texture_ids;
-    std::unordered_map<int, int> texture_surfaces;
+    FlatMap<int, std::pair<int, int>> sprite_textures;
+    FlatMap<int, int> surface_texture_ids;
+    FlatMap<int, int> texture_surfaces;
     std::unordered_set<std::string> loaded_texture_groups;
     std::unordered_map<int, int> shader_texture_stages;
     int next_sprite_texture = 1;
@@ -975,14 +1078,14 @@ struct GameSession::Impl {
     };
     std::vector<GmrtModule> gmrt_modules;
     std::vector<GmrtCodeRef> gmrt_code_refs;
-    std::unordered_map<std::string, GmrtCodeRef> gmrt_functions;
-    std::unordered_map<std::string, StructPtr> gmrt_function_properties;
-    std::unordered_map<const StructValue *, InstancePtr> gmrt_instance_values;
+    FlatMap<std::string, GmrtCodeRef> gmrt_functions;
+    FlatMap<std::string, StructPtr> gmrt_function_properties;
+    FlatMap<const StructValue *, InstancePtr> gmrt_instance_values;
     StructPtr gmrt_global_value;
     struct CollisionRoute {
         int source = -1, target = -1;
     };
-    std::unordered_map<std::uint64_t, CollisionRoute> collision_routes;
+    FlatMap<std::uint64_t, CollisionRoute> collision_routes;
     std::vector<CollisionRoute> tick_collision_routes;
     std::vector<std::uint32_t> tick_collision_route_stamps;
     std::uint32_t tick_collision_route_generation = 0;
@@ -1003,12 +1106,14 @@ struct GameSession::Impl {
     std::array<Matrix4, 3> transform_matrices{identity_matrix(), identity_matrix(), identity_matrix()};
     int next_camera_id = 8, active_camera_id = 0;
     std::vector<int> order, scripts, global_initializers;
-    std::unordered_map<std::string_view, int, VariableStoreHash, std::equal_to<>> code_ids;
-    std::unordered_map<std::string, int, VariableStoreHash, std::equal_to<>> script_names;
+    FlatMap<std::string_view, int, VariableStoreHash, std::equal_to<>> code_ids;
+    FlatMap<std::string, int, VariableStoreHash, std::equal_to<>> script_names;
     std::vector<InstancePtr> instances;
     std::vector<std::vector<std::size_t>> object_instance_indices;
-    std::unordered_map<int, std::size_t> instance_id_indices;
-    std::unordered_map<const VariableStore *, Instance *> instance_store_owners;
+    FlatMap<int, std::size_t> instance_id_indices;
+    int min_instance_id = std::numeric_limits<int>::max();
+    int max_instance_id = std::numeric_limits<int>::min();
+    FlatMap<const VariableStore *, Instance *> instance_store_owners;
     std::vector<std::uint32_t> object_ancestry_stamps;
     std::uint32_t object_ancestry_generation = 0;
     bool object_instance_index_dirty = true;
@@ -1045,7 +1150,7 @@ struct GameSession::Impl {
     std::vector<int> automatic_particle_systems;
     std::vector<int> due_callbacks;
     std::vector<std::pair<LayerVisualEntry, double>> layer_visual_times;
-    std::unordered_map<int, double> draw_object_times;
+    FlatMap<int, double> draw_object_times;
     struct SavedRoom {
         std::vector<InstancePtr> instances;
         VariableStore engine;
@@ -1054,7 +1159,7 @@ struct GameSession::Impl {
     VariableStore globals, engine;
     SymbolVarCache<128> globals_symbol_cache;
     SymbolVarCache<256> engine_symbol_cache;
-    std::unordered_map<int, StructPtr> static_structs;
+    FlatMap<int, StructPtr> static_structs;
     std::unordered_set<int> static_initialized;
     StructPtr ensure_static_struct(int code_id) {
         auto &entry = static_structs[code_id];
@@ -1305,7 +1410,14 @@ struct GameSession::Impl {
     std::unordered_map<int, GifCapture> gif_captures;
     int next_gif_id = 1;
     std::unordered_set<int> hidden_tile_layers;
-    std::unordered_map<int, std::pair<double, double>> tile_layer_offsets;
+    struct DrawLayerInfo {
+        float x = 0, y = 0;
+        std::int32_t ix = 0, iy = 0;
+        bool visible = true;
+        bool int_valid = false;
+    };
+    std::vector<DrawLayerInfo> draw_layers_cache;
+    FlatMap<int, std::pair<double, double>> tile_layer_offsets;
     std::uint32_t tile_layer_global_version = 1;
     int next_layer_element_id = 1'000'000, next_dynamic_layer_id = 1'000'000;
     bool vertex_format_building = false, force_draw_depth = false;
@@ -1383,7 +1495,7 @@ struct GameSession::Impl {
     };
     struct BuiltinRegistry {
         std::vector<BuiltinEntry> entries;
-        std::unordered_map<std::string_view, std::size_t> by_name;
+        FlatMap<std::string_view, std::size_t> by_name;
         void register_builtin(std::string_view name, BuiltinFn fn, int argc = -1, int flags = kBuiltinNone) {
             const auto it = by_name.find(name);
             if (it != by_name.end()) {
@@ -1441,6 +1553,32 @@ struct GameSession::Impl {
             register_builtin("ossafe_fill_rectangle", &Impl::builtin_ossafe_fill_rectangle, 4, kBuiltinFast);
 
             register_all_builtins(r);
+#if REGML_DSI
+            register_builtin("lengthdir_x", &Impl::builtin_fast_lengthdir_x, 2, kBuiltinFast);
+            register_builtin("lengthdir_y", &Impl::builtin_fast_lengthdir_y, 2, kBuiltinFast);
+            register_builtin("dsin", &Impl::builtin_fast_dsin, 1, kBuiltinFast);
+            register_builtin("dcos", &Impl::builtin_fast_dcos, 1, kBuiltinFast);
+            register_builtin("sin", &Impl::builtin_fast_sin, 1, kBuiltinFast);
+            register_builtin("cos", &Impl::builtin_fast_cos, 1, kBuiltinFast);
+            register_builtin("abs", &Impl::builtin_fast_abs, 1, kBuiltinFast);
+            register_builtin("collision_line", &Impl::builtin_fast_collision_line, 7, kBuiltinFast);
+            register_builtin("random", &Impl::builtin_fast_random, 1, kBuiltinFast);
+            register_builtin("choose", &Impl::builtin_fast_choose, -1, kBuiltinFast);
+            register_builtin("draw_sprite_part", &Impl::builtin_fast_draw_sprite_part, 8, kBuiltinFast);
+            register_builtin("draw_sprite_part_ext", &Impl::builtin_fast_draw_sprite_part_ext, 12, kBuiltinFast);
+            register_builtin("instance_exists", &Impl::builtin_fast_instance_exists, 1, kBuiltinFast);
+            register_builtin("real", &Impl::builtin_h_real, 1, kBuiltinFast);
+            register_builtin("sprite_get_width", &Impl::builtin_h_sprite_get_width, 1, kBuiltinFast);
+            register_builtin("sprite_get_height", &Impl::builtin_h_sprite_get_width, 1, kBuiltinFast);
+            register_builtin("sprite_get_xoffset", &Impl::builtin_h_sprite_get_width, 1, kBuiltinFast);
+            register_builtin("sprite_get_yoffset", &Impl::builtin_h_sprite_get_width, 1, kBuiltinFast);
+            register_builtin("surface_get_width", &Impl::builtin_h_surface_get_width, 1, kBuiltinFast);
+            register_builtin("surface_get_height", &Impl::builtin_h_surface_get_width, 1, kBuiltinFast);
+            register_builtin("collision_rectangle", &Impl::builtin_fast_collision_rectangle, 7, kBuiltinFast);
+            register_builtin("collision_point", &Impl::builtin_h_collision_point, 5, kBuiltinFast);
+            register_builtin("place_meeting", &Impl::builtin_h_place_meeting, 3, kBuiltinFast);
+            register_builtin("instance_place", &Impl::builtin_h_place_meeting, 3, kBuiltinFast);
+#endif
             return r;
         }();
         return reg;
@@ -1506,7 +1644,7 @@ struct GameSession::Impl {
                 function_targets_[id].builtin_index = idx;
                 if ((entry.flags & kBuiltinFast) != 0)
                     function_targets_[id].builtin = entry.fn;
-            } else if (const auto it = heterogeneous_find(script_names, name);
+            } else if (const auto it = script_names.find(name);
                        it != script_names.end()) {
                 function_targets_[id].script_code = it->second;
             }
@@ -1528,17 +1666,47 @@ struct GameSession::Impl {
         std::vector<std::uint32_t> branch_targets;
         std::vector<WarmVariable> warm_vars;
         static constexpr std::uint16_t kNoLocalSlot = 0xFFFF;
+        struct SuperOp {
+            enum class Kind : std::uint8_t {
+                none = 0,
+                push_i32_pop_local,
+                push_local_pop_local,
+                push_local_push_i32_addsub_pop,
+                push_local_push_i32_cmp_branch,
+                push_local_push_i32,
+                push_i32_pop_var,
+                push_var_pop_var,
+                push_var_push_i32_addsub_pop,
+                push_var_push_i32_cmp_branch,
+                push_local_push_str_cmp_branch,
+            };
+            Kind kind = Kind::none;
+            std::uint8_t aux = 0;
+            std::uint16_t src_slot = kNoLocalSlot;
+            std::uint16_t dst_slot = kNoLocalSlot;
+            std::int32_t imm = 0;
+            std::uint32_t target = 0;
+        };
+        struct StrChainSkip {
+            std::uint64_t mask_lo = 0;
+            std::uint64_t mask_hi = 0;
+            std::uint32_t skip_target = 0;
+            std::uint32_t insns_skipped = 0;
+        };
         std::vector<std::uint16_t> local_slots;
+        std::vector<SuperOp> super_ops;
+        std::vector<StrChainSkip> str_chains;
         std::uint16_t local_slot_count = 0;
         bool needs_argument_map = false;
         std::array<std::array<std::uint16_t, 2>, 16> arg_slots{};
         std::array<std::array<std::uint32_t, 2>, 16> arg_symbols{};
     };
 #if REGML_DSI
-    std::array<ProgramExecMeta, 64> program_exec_meta{};
+    std::array<ProgramExecMeta, 256> program_exec_meta{};
 #else
     std::array<ProgramExecMeta, 64> program_exec_meta{};
 #endif
+    std::size_t exec_meta_seq = 0;
 
     [[nodiscard]] static DataType compute_stack_type(const Instruction &ins) noexcept {
         const auto opcode = ins.opcode();
@@ -1580,7 +1748,7 @@ struct GameSession::Impl {
     }
     ProgramExecMeta *ensure_program_exec_meta(int code, const Program &program) {
         const auto n = program.instructions.size();
-        if (code < 0 || n == 0 || n > 4096) {
+        if (code < 0 || n == 0 || n > 16384) {
             return nullptr;
         }
         constexpr std::size_t kExecMetaMask = program_exec_meta.size() - 1U;
@@ -1590,7 +1758,7 @@ struct GameSession::Impl {
         };
         auto &direct = program_exec_meta[static_cast<std::size_t>(code) & kExecMetaMask];
         if (compatible(direct, code)) {
-            direct.last_used_frame = frame;
+            direct.last_used_frame = ++exec_meta_seq;
             return &direct;
         }
         std::size_t empty_idx = program_exec_meta.size();
@@ -1599,7 +1767,7 @@ struct GameSession::Impl {
         for (std::size_t i = 0; i < program_exec_meta.size(); ++i) {
             auto &entry = program_exec_meta[i];
             if (compatible(entry, code)) {
-                entry.last_used_frame = frame;
+                entry.last_used_frame = ++exec_meta_seq;
                 return &entry;
             }
             if (entry.pins != 0)
@@ -1620,11 +1788,13 @@ struct GameSession::Impl {
         meta.pins = 0;
         meta.code = code;
         meta.instruction_count = n;
-        meta.last_used_frame = frame;
+        meta.last_used_frame = ++exec_meta_seq;
         meta.stack_types.resize(n);
         meta.branch_targets.assign(n, std::numeric_limits<std::uint32_t>::max());
         meta.warm_vars.clear();
         meta.local_slots.assign(n, ProgramExecMeta::kNoLocalSlot);
+        meta.super_ops.assign(n, ProgramExecMeta::SuperOp{});
+        meta.str_chains.clear();
         meta.local_slot_count = 0;
         meta.needs_argument_map = false;
         for (auto &entry : meta.arg_slots)
@@ -1770,46 +1940,7 @@ struct GameSession::Impl {
                     meta.local_slots[i] = ProgramExecMeta::kNoLocalSlot;
             }
         }
-        std::vector<std::uint32_t> warm_blocked;
-        std::vector<ProgramExecMeta::WarmVariable> warm_candidates;
-        warm_blocked.reserve(64);
-        warm_candidates.reserve(64);
-        for (std::size_t i = 0; i < n; ++i) {
-            const auto &ins = program.instructions[i];
-            if (!instruction_is_variable_operand(ins) || ins.symbol_id == Instruction::no_symbol ||
-                static_cast<std::size_t>(ins.symbol_id) >= linked.variables.size())
-                continue;
-            const auto kind = (ins.reference_value() >> 24) & 0xf8;
-            if (kind != 0xa0) {
-                warm_blocked.push_back(ins.symbol_id);
-                continue;
-            }
-            const auto scope = regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
-            const auto &name = linked.variables[ins.symbol_id].name;
-            if (scope == -7 || name.starts_with("argument"))
-                continue;
-            if (scope == -1 || scope == -6 || scope == -2 || scope == -5)
-                warm_candidates.push_back({ins.symbol_id, scope});
-        }
-        std::sort(warm_blocked.begin(), warm_blocked.end());
-        warm_blocked.erase(std::unique(warm_blocked.begin(), warm_blocked.end()), warm_blocked.end());
-        std::sort(warm_candidates.begin(), warm_candidates.end(),
-                  [](const ProgramExecMeta::WarmVariable &left,
-                     const ProgramExecMeta::WarmVariable &right) {
-                      return left.symbol != right.symbol ? left.symbol < right.symbol
-                                                         : left.scope < right.scope;
-                  });
-        warm_candidates.erase(std::unique(warm_candidates.begin(), warm_candidates.end(),
-                                          [](const ProgramExecMeta::WarmVariable &left,
-                                             const ProgramExecMeta::WarmVariable &right) {
-                                              return left.symbol == right.symbol &&
-                                                     left.scope == right.scope;
-                                          }),
-                              warm_candidates.end());
-        for (const auto &candidate : warm_candidates) {
-            if (!std::binary_search(warm_blocked.begin(), warm_blocked.end(), candidate.symbol))
-                meta.warm_vars.push_back(candidate);
-        }
+        // Skip dead warm_vars scan/alloc/sort (never read).
         for (std::size_t i = 0; i < n; ++i) {
             const auto &ins = program.instructions[i];
             meta.stack_types[i] = compute_stack_type(ins);
@@ -1821,12 +1952,264 @@ struct GameSession::Impl {
                     meta.branch_targets[i] = static_cast<std::uint32_t>(*t);
             }
         }
+        // Build branch-target mask so superinstructions never fuse across a jump target.
+        std::vector<std::uint8_t> is_branch_target(n, 0);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto t = meta.branch_targets[i];
+            if (t < n)
+                is_branch_target[t] = 1;
+        }
+        auto is_push_op = [](Opcode op) noexcept {
+            return op == Opcode::push_i || op == Opcode::push || op == Opcode::push_local ||
+                   op == Opcode::push_global || op == Opcode::push_builtin;
+        };
+        auto match_local_slot = [&](std::size_t idx, bool is_write, std::uint16_t &out_slot) noexcept -> bool {
+            const auto &ins = program.instructions[idx];
+            const auto op = ins.opcode();
+            if (is_write) {
+                if (op != Opcode::pop || ins.type1 == DataType::int16)
+                    return false;
+            } else {
+                if (!is_push_op(op) || ins.type1 != DataType::variable)
+                    return false;
+            }
+            const auto sym = ins.symbol_id;
+            if (sym == Instruction::no_symbol || static_cast<std::size_t>(sym) >= linked.variables.size() ||
+                static_cast<std::size_t>(sym) >= var_meta_.size())
+                return false;
+            const auto kind = (ins.reference_value() >> 24) & 0xf8;
+            if (kind != 0xa0)
+                return false;
+            const auto scope = regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+            const auto &vm = var_meta_[sym];
+            if (scope != -7 && !vm.local_name)
+                return false;
+            if (vm.is_argument() || vm.is_engine() || vm.special_read || vm.alarm_array ||
+                vm.argument_digit_name || vm.read_side_effect())
+                return false;
+            const auto slot = meta.local_slots[idx];
+            if (slot == ProgramExecMeta::kNoLocalSlot || slot >= VmScratch::kMaxLocalSlots)
+                return false;
+            out_slot = slot;
+            return true;
+        };
+        auto match_scoped_var = [&](std::size_t idx, bool is_write, std::uint16_t &out_sym,
+                                    bool &out_is_global) noexcept -> bool {
+            const auto &ins = program.instructions[idx];
+            const auto op = ins.opcode();
+            if (is_write) {
+                if (op != Opcode::pop || ins.type1 == DataType::int16)
+                    return false;
+            } else {
+                if (!is_push_op(op) || ins.type1 != DataType::variable)
+                    return false;
+            }
+            const auto sym = ins.symbol_id;
+            if (sym == Instruction::no_symbol || sym >= 0xFFFFU ||
+                static_cast<std::size_t>(sym) >= linked.variables.size() ||
+                static_cast<std::size_t>(sym) >= var_meta_.size())
+                return false;
+            const auto kind = (ins.reference_value() >> 24) & 0xf8;
+            if (kind != 0xa0)
+                return false;
+            const auto scope = regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+            if (scope != -1 && scope != -5)
+                return false;
+            const auto &vm = var_meta_[sym];
+            if (vm.local_name || vm.is_argument() || vm.is_engine() || vm.special_read ||
+                vm.alarm_array || vm.read_side_effect() || (is_write && vm.write_side_effect()))
+                return false;
+            out_sym = static_cast<std::uint16_t>(sym);
+            out_is_global = (scope == -5);
+            return true;
+        };
+        auto match_i32_push = [&](std::size_t idx, std::int32_t &out_imm) noexcept -> bool {
+            const auto &ins = program.instructions[idx];
+            if (!is_push_op(ins.opcode()) || ins.type1 == DataType::variable ||
+                ins.type1 == DataType::string)
+                return false;
+            if (ins.immediate_kind != Instruction::ImmediateKind::int32 ||
+                ins.symbol_id != Instruction::no_symbol)
+                return false;
+            out_imm = ins.immediate_i32();
+            return true;
+        };
+        auto span_clear = [&](std::size_t start, std::size_t len) noexcept {
+            for (std::size_t k = 1; k < len; ++k)
+                if (is_branch_target[start + k])
+                    return false;
+            return true;
+        };
+        for (std::size_t i = 0; i < n; ) {
+            std::uint16_t s0 = 0, s1 = 0;
+            bool g0 = false, g1 = false;
+            std::int32_t imm = 0;
+            // 4-op: push_local + push_i32 + (add|sub) + pop_local
+            if (i + 3 < n && span_clear(i, 4) && match_local_slot(i, false, s0) &&
+                match_i32_push(i + 1, imm) && match_local_slot(i + 3, true, s1)) {
+                const auto op2 = program.instructions[i + 2].opcode();
+                if (op2 == Opcode::add || op2 == Opcode::sub) {
+                    meta.super_ops[i] = {ProgramExecMeta::SuperOp::Kind::push_local_push_i32_addsub_pop,
+                                         static_cast<std::uint8_t>(op2 == Opcode::sub ? 1 : 0),
+                                         s0, s1, imm, 0};
+                    i += 4;
+                    continue;
+                }
+            }
+            // 4-op: push_local + push_i32 + cmp + (branch_false|branch_true)
+            if (i + 3 < n && span_clear(i, 4) && match_local_slot(i, false, s0) &&
+                match_i32_push(i + 1, imm) && program.instructions[i + 2].opcode() == Opcode::cmp) {
+                const auto op3 = program.instructions[i + 3].opcode();
+                if (op3 == Opcode::branch_false || op3 == Opcode::branch_true) {
+                    const auto cmp_code = static_cast<std::uint8_t>(program.instructions[i + 2].comparison());
+                    meta.super_ops[i] = {
+                        ProgramExecMeta::SuperOp::Kind::push_local_push_i32_cmp_branch,
+                        static_cast<std::uint8_t>((cmp_code & 0x0fU) | (op3 == Opcode::branch_true ? 0x80U : 0U)),
+                        s0, ProgramExecMeta::kNoLocalSlot, imm, meta.branch_targets[i + 3]};
+                    i += 4;
+                    continue;
+                }
+            }
+            // 4-op: push_local + push.s + cmp + (branch_false|branch_true)
+            if (i + 3 < n && span_clear(i, 4) && match_local_slot(i, false, s0)) {
+                const auto &ins1 = program.instructions[i + 1];
+                const auto op1 = ins1.opcode();
+                const auto op2 = program.instructions[i + 2].opcode();
+                const auto op3 = program.instructions[i + 3].opcode();
+                if (is_push_op(op1) && ins1.type1 == DataType::string &&
+                    ins1.reference_value() <= static_cast<std::uint32_t>(INT32_MAX) &&
+                    op2 == Opcode::cmp &&
+                    (op3 == Opcode::branch_false || op3 == Opcode::branch_true)) {
+                    const auto cmp_code = static_cast<std::uint8_t>(program.instructions[i + 2].comparison());
+                    const std::string_view lit = package.string_at(ins1.reference_value());
+                    std::uint8_t aux = static_cast<std::uint8_t>(
+                        (cmp_code & 0x0fU) | (op3 == Opcode::branch_true ? 0x80U : 0U));
+                    std::int32_t lit_imm = static_cast<std::int32_t>(ins1.reference_value());
+                    if (lit.size() == 1 && (cmp_code == 3 || cmp_code == 4)) {
+                        aux |= 0x40U; // lit_imm stores raw single-byte literal (no string_at() at runtime)
+                        lit_imm = static_cast<std::int32_t>(static_cast<unsigned char>(lit[0]));
+                    }
+                    meta.super_ops[i] = {
+                        ProgramExecMeta::SuperOp::Kind::push_local_push_str_cmp_branch,
+                        aux, s0, ProgramExecMeta::kNoLocalSlot,
+                        lit_imm, meta.branch_targets[i + 3]};
+                    i += 4;
+                    continue;
+                }
+            }
+            // 4-op: push_var(self|global) + push_i32 + (add|sub) + pop_var(self|global)
+            if (i + 3 < n && span_clear(i, 4) && match_scoped_var(i, false, s0, g0) &&
+                match_i32_push(i + 1, imm) && match_scoped_var(i + 3, true, s1, g1)) {
+                const auto op2 = program.instructions[i + 2].opcode();
+                if (op2 == Opcode::add || op2 == Opcode::sub) {
+                    const std::uint8_t aux = static_cast<std::uint8_t>(
+                        (op2 == Opcode::sub ? 1U : 0U) | (g0 ? 2U : 0U) | (g1 ? 4U : 0U));
+                    meta.super_ops[i] = {ProgramExecMeta::SuperOp::Kind::push_var_push_i32_addsub_pop,
+                                         aux, s0, s1, imm, 0};
+                    i += 4;
+                    continue;
+                }
+            }
+            // 4-op: push_var(self|global) + push_i32 + cmp + (branch_false|branch_true)
+            if (i + 3 < n && span_clear(i, 4) && match_scoped_var(i, false, s0, g0) &&
+                match_i32_push(i + 1, imm) && program.instructions[i + 2].opcode() == Opcode::cmp) {
+                const auto op3 = program.instructions[i + 3].opcode();
+                if (op3 == Opcode::branch_false || op3 == Opcode::branch_true) {
+                    const auto cmp_code = static_cast<std::uint8_t>(program.instructions[i + 2].comparison());
+                    meta.super_ops[i] = {
+                        ProgramExecMeta::SuperOp::Kind::push_var_push_i32_cmp_branch,
+                        static_cast<std::uint8_t>((cmp_code & 0x0fU) | (g0 ? 0x40U : 0U) |
+                                                  (op3 == Opcode::branch_true ? 0x80U : 0U)),
+                        s0, ProgramExecMeta::kNoLocalSlot, imm, meta.branch_targets[i + 3]};
+                    i += 4;
+                    continue;
+                }
+            }
+            // 2-op: push_i32 + pop_local
+            if (i + 1 < n && span_clear(i, 2) && match_i32_push(i, imm) &&
+                match_local_slot(i + 1, true, s1)) {
+                meta.super_ops[i] = {ProgramExecMeta::SuperOp::Kind::push_i32_pop_local,
+                                     0, ProgramExecMeta::kNoLocalSlot, s1, imm, 0};
+                i += 2;
+                continue;
+            }
+            // 2-op: push_local + pop_local
+            if (i + 1 < n && span_clear(i, 2) && match_local_slot(i, false, s0) &&
+                match_local_slot(i + 1, true, s1)) {
+                meta.super_ops[i] = {ProgramExecMeta::SuperOp::Kind::push_local_pop_local,
+                                     0, s0, s1, 0, 0};
+                i += 2;
+                continue;
+            }
+            // 2-op: push_i32 + pop_var(self|global)
+            if (i + 1 < n && span_clear(i, 2) && match_i32_push(i, imm) &&
+                match_scoped_var(i + 1, true, s1, g1)) {
+                meta.super_ops[i] = {ProgramExecMeta::SuperOp::Kind::push_i32_pop_var,
+                                     static_cast<std::uint8_t>(g1 ? 1U : 0U),
+                                     ProgramExecMeta::kNoLocalSlot, s1, imm, 0};
+                i += 2;
+                continue;
+            }
+            // 2-op: push_var(self|global) + pop_var(self|global)
+            if (i + 1 < n && span_clear(i, 2) && match_scoped_var(i, false, s0, g0) &&
+                match_scoped_var(i + 1, true, s1, g1)) {
+                meta.super_ops[i] = {ProgramExecMeta::SuperOp::Kind::push_var_pop_var,
+                                     static_cast<std::uint8_t>((g0 ? 1U : 0U) | (g1 ? 2U : 0U)),
+                                     s0, s1, 0, 0};
+                i += 2;
+                continue;
+            }
+            // 2-op: push_local + push_i32
+            if (i + 1 < n && span_clear(i, 2) && match_local_slot(i, false, s0) &&
+                match_i32_push(i + 1, imm)) {
+                meta.super_ops[i] = {ProgramExecMeta::SuperOp::Kind::push_local_push_i32,
+                                     static_cast<std::uint8_t>(program.instructions[i + 1].type1),
+                                     s0, ProgramExecMeta::kNoLocalSlot, imm, 0};
+                i += 2;
+                continue;
+            }
+            ++i;
+        }
+        // Fuse consecutive single-byte ASCII equality `if (local == 'X')` chains into a 128-bit
+        // skip bitmask so non-matching characters bypass the entire chain in one branch.
+        for (std::size_t idx = 0; idx < n; ++idx) {
+            auto &head = meta.super_ops[idx];
+            if (head.kind != ProgramExecMeta::SuperOp::Kind::push_local_push_str_cmp_branch ||
+                head.aux != (0x40U | 3U) || static_cast<std::uint32_t>(head.imm) >= 128U)
+                continue;
+            std::uint64_t mlo = 0, mhi = 0;
+            std::uint32_t cur = static_cast<std::uint32_t>(idx);
+            std::uint32_t count = 0;
+            std::uint32_t end_target = head.target;
+            while (cur < n && count < 64U) {
+                const auto &s = meta.super_ops[cur];
+                if (s.kind != ProgramExecMeta::SuperOp::Kind::push_local_push_str_cmp_branch ||
+                    s.src_slot != head.src_slot || s.aux != (0x40U | 3U) ||
+                    static_cast<std::uint32_t>(s.imm) >= 128U)
+                    break;
+                const unsigned ch = static_cast<unsigned>(s.imm);
+                if (ch < 64U)
+                    mlo |= (std::uint64_t{1} << ch);
+                else
+                    mhi |= (std::uint64_t{1} << (ch - 64U));
+                end_target = s.target;
+                ++count;
+                if (end_target <= cur || end_target >= n)
+                    break;
+                cur = end_target;
+            }
+            if (count >= 3U && meta.str_chains.size() < ProgramExecMeta::kNoLocalSlot) {
+                head.dst_slot = static_cast<std::uint16_t>(meta.str_chains.size());
+                meta.str_chains.push_back({mlo, mhi, end_target, count * 4U});
+            }
+        }
         return &meta;
     }
     int hottest_draw_code = -1;
     double hottest_draw_ms = 0;
     std::size_t hottest_draw_insns = 0;
     std::uint32_t shared_cache_generation = 0x80000001U;
+    std::uint32_t store_death_epoch = 1;
     void bump_shared_cache_generation() noexcept {
         if (++shared_cache_generation == 0)
             shared_cache_generation = 0x80000001U;
@@ -1839,6 +2222,7 @@ struct GameSession::Impl {
             std::uint32_t symbol = Instruction::no_symbol;
             std::uint32_t generation = 0;
             std::uint32_t engine_size = 0;
+            std::uint32_t store_generation = 0;
         };
         struct BranchCacheEntry {
             std::uint32_t offset = std::numeric_limits<std::uint32_t>::max();
@@ -1863,6 +2247,7 @@ struct GameSession::Impl {
         std::array<BranchCacheEntry, 64> branch_cache{};
         std::size_t branch_cache_code = std::numeric_limits<std::size_t>::max();
         std::uint32_t variable_cache_generation = 0;
+        std::uint32_t variable_cache_death_epoch = 0;
         struct Environment {
             InstancePtr saved, saved_other;
             StructPtr saved_struct;
@@ -3055,7 +3440,7 @@ struct GameSession::Impl {
         const bool has_layer_effects =
             package.find_chunk("FEDS") != nullptr || package.find_chunk("FEAT") != nullptr;
         if (room.has_layers && r.u32(layer_list_offset)) {
-            std::unordered_map<int, int> instance_layers;
+            FlatMap<int, int> instance_layers;
             for (const auto layer_offset : list(r.u32(layer_list_offset), *ro)) {
 #if REGML_DSI
                 const std::size_t h_len = has_layer_effects ? 56 : 36;
@@ -3301,6 +3686,8 @@ struct GameSession::Impl {
         if (!object_instance_index_dirty && object_instance_indices.size() == objects.size()) {
             const auto index = instances.size() - 1;
             instance_id_indices.try_emplace(inst->id, index);
+            if (inst->id < min_instance_id) min_instance_id = inst->id;
+            if (inst->id > max_instance_id) max_instance_id = inst->id;
             add_instance_to_object_index(index);
         } else {
             object_instance_index_dirty = true;
@@ -3313,6 +3700,27 @@ struct GameSession::Impl {
         double left, right, top, bottom;
         bool valid;
     };
+    static inline void fast_sincos_deg(double deg, double &out_cos, double &out_sin) noexcept {
+#if REGML_DSI
+        float c = 0.0f, s = 0.0f;
+        dsi_gpu_sincos_deg(static_cast<float>(deg), c, s);
+        out_cos = static_cast<double>(c);
+        out_sin = static_cast<double>(s);
+#else
+        const double rad = deg * (3.141592653589793 / 180.0);
+        out_cos = std::cos(rad);
+        out_sin = std::sin(rad);
+#endif
+    }
+    static inline double fast_wrap(double x, double period) noexcept {
+        if (x >= 0.0 && x < period)
+            return x;
+        if (x >= period && x < period * 2.0)
+            return x - period;
+        if (x < 0.0 && x >= -period)
+            return x + period;
+        return std::fmod(std::fmod(x, period) + period, period);
+    }
     static void update_polar_from_velocity(double h, double v, Value &speed_out, Value &dir_out) noexcept {
         if (h == 0.0 && v == 0.0) {
             speed_out = 0.0;
@@ -3328,35 +3736,32 @@ struct GameSession::Impl {
             dir_out = v < 0.0 ? 90.0 : 270.0;
             return;
         }
+#if REGML_DSI
+        const float hf = static_cast<float>(h), vf = static_cast<float>(v);
+        speed_out = static_cast<double>(std::sqrt(hf * hf + vf * vf));
+        const float deg = std::atan2(-vf, hf) * 57.29577951308232f;
+        dir_out = static_cast<double>(deg < 0.0f ? deg + 360.0f : deg);
+#else
         speed_out = std::sqrt(h * h + v * v);
         const double deg = std::atan2(-v, h) * (180.0 / 3.141592653589793);
         dir_out = deg < 0.0 ? deg + 360.0 : deg;
+#endif
     }
-    Bounds bounds(const Instance &i, double x, double y, bool full_sprite = false, int resolved_sprite = -2) const {
-        int id = full_sprite ? -1 : (resolved_sprite != -2 ? resolved_sprite : number(i.cached_or(i.cached_vars.mask_index, "mask_index")));
-        if (id < 0)
-            id = number(i.cached_or(i.cached_vars.sprite_index, "sprite_index"));
-        if (id < 0)
-            return {x, x, y, y, false};
-        const double sx = value_number(i.cached_or(i.cached_vars.image_xscale, "image_xscale")),
-                     sy = value_number(i.cached_or(i.cached_vars.image_yscale, "image_yscale"));
-        const double raw_angle = value_number(i.cached_or(i.cached_vars.image_angle, "image_angle"));
-        if (!full_sprite && i.bbox_cache.populated && i.bbox_cache.sprite_id == id &&
-            i.bbox_cache.x == x && i.bbox_cache.y == y &&
-            i.bbox_cache.xscale == sx && i.bbox_cache.yscale == sy && i.bbox_cache.angle == raw_angle) {
-            return {i.bbox_cache.left, i.bbox_cache.right, i.bbox_cache.top, i.bbox_cache.bottom, i.bbox_cache.valid_box};
-        }
+    [[gnu::noinline]] Bounds bounds_cold(const Instance &i, int id, double x, double y, double sx, double sy,
+                                         double raw_angle, bool full_sprite) const {
         const auto &s = assets.sprite(id);
         const int left = full_sprite ? 0 : s.left, right = full_sprite ? s.width : s.right + 1,
                   top = full_sprite ? 0 : s.top, bottom = full_sprite ? s.height : s.bottom + 1;
-        const double a = raw_angle * 3.141592653589793 / 180;
         Bounds out;
-        if (a == 0) {
+        if (raw_angle == 0) {
             const double x1 = x + (left - s.ox) * sx, x2 = x + (right - s.ox) * sx,
                          y1 = y + (top - s.oy) * sy, y2 = y + (bottom - s.oy) * sy;
-            out = {std::min(x1, x2), std::max(x1, x2), std::min(y1, y2), std::max(y1, y2), true};
+            out = (sx >= 0 && sy >= 0)
+                      ? Bounds{x1, x2, y1, y2, true}
+                      : Bounds{std::min(x1, x2), std::max(x1, x2), std::min(y1, y2), std::max(y1, y2), true};
         } else {
-            const double c = std::cos(a), sn = std::sin(a);
+            double c = 1.0, sn = 0.0;
+            fast_sincos_deg(raw_angle, c, sn);
             out = {INFINITY, -INFINITY, INFINITY, -INFINITY, true};
             for (double px : {double(left - s.ox), double(right - s.ox)})
                 for (double py : {double(top - s.oy), double(bottom - s.oy)}) {
@@ -3372,6 +3777,22 @@ struct GameSession::Impl {
         }
         return out;
     }
+    Bounds bounds(const Instance &i, double x, double y, bool full_sprite = false, int resolved_sprite = -2) const {
+        int id = full_sprite ? -1 : (resolved_sprite != -2 ? resolved_sprite : number(i.cached_or(i.cached_vars.mask_index, "mask_index")));
+        if (id < 0)
+            id = number(i.cached_or(i.cached_vars.sprite_index, "sprite_index"));
+        if (id < 0)
+            return {x, x, y, y, false};
+        const double sx = value_number(i.cached_or(i.cached_vars.image_xscale, "image_xscale")),
+                     sy = value_number(i.cached_or(i.cached_vars.image_yscale, "image_yscale"));
+        const double raw_angle = value_number(i.cached_or(i.cached_vars.image_angle, "image_angle"));
+        if (!full_sprite && i.bbox_cache.populated && i.bbox_cache.sprite_id == id &&
+            i.bbox_cache.x == x && i.bbox_cache.y == y &&
+            i.bbox_cache.xscale == sx && i.bbox_cache.yscale == sy && i.bbox_cache.angle == raw_angle) {
+            return {i.bbox_cache.left, i.bbox_cache.right, i.bbox_cache.top, i.bbox_cache.bottom, i.bbox_cache.valid_box};
+        }
+        return bounds_cold(i, id, x, y, sx, sy, raw_angle, full_sprite);
+    }
     Bounds bounds(const Instance &i, int resolved_sprite = -2) const {
         return bounds(i, value_number(i.cached_or(i.cached_vars.x, "x")),
                       value_number(i.cached_or(i.cached_vars.y, "y")), false, resolved_sprite);
@@ -3384,7 +3805,7 @@ struct GameSession::Impl {
         const GameAssets::Sprite *sprite = nullptr;
         std::span<const std::uint8_t> pixels;
         std::size_t stride = 0;
-        double x = 0, y = 0, sx = 1, sy = 1, c = 1, sn = 0;
+        double x = 0, y = 0, sx = 1, sy = 1, inv_sx = 1, inv_sy = 1, c = 1, sn = 0;
     };
     CollisionMask collision_mask(const Instance &i, double x, double y) const {
         CollisionMask mask;
@@ -3396,19 +3817,25 @@ struct GameSession::Impl {
                      sy = value_number(i.cached_or(i.cached_vars.image_yscale, "image_yscale"));
         if (sx == 0 || sy == 0)
             return mask;
-        const double angle = value_number(i.cached_or(i.cached_vars.image_angle, "image_angle")) * 3.141592653589793 / 180;
+        const double raw_angle = value_number(i.cached_or(i.cached_vars.image_angle, "image_angle"));
         mask.sprite = &sprite;
         mask.x = x;
         mask.y = y;
         mask.sx = sx;
         mask.sy = sy;
-        mask.c = angle == 0 ? 1 : std::cos(angle);
-        mask.sn = angle == 0 ? 0 : std::sin(angle);
+        mask.inv_sx = 1.0 / sx;
+        mask.inv_sy = 1.0 / sy;
+        if (raw_angle == 0.0) {
+            mask.c = 1.0;
+            mask.sn = 0.0;
+        } else {
+            fast_sincos_deg(raw_angle, mask.c, mask.sn);
+        }
         if (sprite.precise && sprite.mask_count != 0) {
             const double frame = value_number(i.cached_or(i.cached_vars.image_index, "image_index"));
             const auto count = static_cast<double>(sprite.mask_count);
             const auto index =
-                static_cast<std::size_t>(std::fmod(std::fmod(std::floor(frame), count) + count, count));
+                static_cast<std::size_t>(fast_wrap(std::floor(frame), count));
             mask.pixels = assets.mask_frame(id, index);
             mask.stride = (static_cast<std::size_t>(sprite.width) + 7) / 8;
         }
@@ -3419,8 +3846,10 @@ struct GameSession::Impl {
             return false;
         const auto &sprite = *mask.sprite;
         const double dx = world_x - mask.x, dy = world_y - mask.y;
-        const int px = static_cast<int>(std::floor((dx * mask.c - dy * mask.sn) / mask.sx + sprite.ox));
-        const int py = static_cast<int>(std::floor((dx * mask.sn + dy * mask.c) / mask.sy + sprite.oy));
+        const int px = static_cast<int>(std::floor(
+            (mask.sn == 0.0 ? dx : (dx * mask.c - dy * mask.sn)) * mask.inv_sx + sprite.ox));
+        const int py = static_cast<int>(std::floor(
+            (mask.sn == 0.0 ? dy : (dx * mask.sn + dy * mask.c)) * mask.inv_sy + sprite.oy));
         if (px < sprite.left || px > sprite.right || py < sprite.top || py > sprite.bottom || px < 0 ||
             py < 0 || px >= sprite.width || py >= sprite.height)
             return false;
@@ -3456,7 +3885,7 @@ struct GameSession::Impl {
                static_cast<std::uint32_t>(y);
     }
     static bool collision_cell_coordinate(double coordinate, std::int32_t &cell) noexcept {
-        const double value = std::floor(coordinate / 64.0);
+        const double value = std::floor(coordinate * (1.0 / 64.0));
         if (!std::isfinite(value) || value < std::numeric_limits<std::int32_t>::min() ||
             value > std::numeric_limits<std::int32_t>::max())
             return false;
@@ -3634,15 +4063,15 @@ struct GameSession::Impl {
                                                    Instance *inst,
                                                    bool create,
                                                    bool check_engine) {
-        const auto engine_size = static_cast<std::uint32_t>(engine.size());
+        const auto cache_tag = store->generation() ^ (check_engine ? (engine.generation() * 0x9e3779b1U) : 0U);
         SymbolVarCache<64> *inst_cache = inst ? &inst->symbol_cache : nullptr;
         SymbolVarCache<128> *global_cache =
             (!inst && store == &globals) ? &globals_symbol_cache : nullptr;
         if (inst_cache) {
-            if (Value *cached = inst_cache->find(symbol_id, engine_size, check_engine))
+            if (Value *cached = inst_cache->find(symbol_id, cache_tag, true))
                 return cached;
         } else if (global_cache) {
-            if (Value *cached = global_cache->find(symbol_id, engine_size, false))
+            if (Value *cached = global_cache->find(symbol_id, cache_tag, true))
                 return cached;
         }
         if (symbol_id >= linked.variables.size())
@@ -3656,16 +4085,17 @@ struct GameSession::Impl {
             value = &store->try_emplace(name).first->second;
         }
         if (value) {
+            const auto new_tag = store->generation() ^ (check_engine ? (engine.generation() * 0x9e3779b1U) : 0U);
             if (inst_cache)
-                inst_cache->insert(symbol_id, engine_size, value);
+                inst_cache->insert(symbol_id, new_tag, value);
             else if (global_cache)
-                global_cache->insert(symbol_id, engine_size, value);
+                global_cache->insert(symbol_id, new_tag, value);
         }
         return value;
     }
     [[nodiscard]] Value *lookup_engine_var(std::uint32_t symbol_id, bool create) {
-        const auto engine_size = static_cast<std::uint32_t>(engine.size());
-        if (Value *cached = engine_symbol_cache.find(symbol_id, engine_size, true))
+        const auto engine_gen = engine.generation();
+        if (Value *cached = engine_symbol_cache.find(symbol_id, engine_gen, true))
             return cached;
         if (symbol_id >= linked.variables.size())
             return nullptr;
@@ -3678,14 +4108,25 @@ struct GameSession::Impl {
             value = &engine.emplace(name, Value{}).first->second;
         }
         if (value)
-            engine_symbol_cache.insert(symbol_id, static_cast<std::uint32_t>(engine.size()), value);
+            engine_symbol_cache.insert(symbol_id, engine.generation(), value);
         return value;
+    }
+    void note_instance_geometry_write_inst(Instance *inst, std::string_view name) {
+        if (spatial_geometry_variable(name)) {
+            note_collision_geometry_change();
+            if (spatial_grid_built && inst)
+                update_spatial_instance(*inst);
+        } else if (name == "image_index") {
+            note_collision_geometry_change();
+        }
     }
     void note_instance_geometry_write(const VariableStore *store, std::string_view name) {
         if (spatial_geometry_variable(name)) {
             note_collision_geometry_change();
-            if (const auto found = instance_store_owners.find(store); found != instance_store_owners.end())
-                update_spatial_instance(*found->second);
+            if (spatial_grid_built) {
+                if (const auto found = instance_store_owners.find(store); found != instance_store_owners.end())
+                    update_spatial_instance(*found->second);
+            }
         } else if (name == "image_index") {
             note_collision_geometry_change();
         }
@@ -3698,6 +4139,7 @@ struct GameSession::Impl {
         collision_target_instance_count = 0;
         collision_grid_entries.clear();
         collision_grid_large_instances.clear();
+        bool entries_sorted = true;
         for (std::size_t index = 0; index < collision_instances.size(); ++index) {
             const auto &instance = collision_instances[index];
             if (!instance->alive || instance->object < 0 ||
@@ -3717,16 +4159,24 @@ struct GameSession::Impl {
             }
             (void)cell_count;
             for (std::int64_t y = top; y <= bottom; ++y)
-                for (std::int64_t x = left; x <= right; ++x)
-                    collision_grid_entries.push_back(
-                        {collision_cell_key(static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)),
-                         index});
+                for (std::int64_t x = left; x <= right; ++x) {
+                    const std::uint64_t key =
+                        collision_cell_key(static_cast<std::int32_t>(x), static_cast<std::int32_t>(y));
+                    if (entries_sorted && !collision_grid_entries.empty()) {
+                        const auto &prev = collision_grid_entries.back();
+                        if (key < prev.cell || (key == prev.cell && index < prev.instance_index))
+                            entries_sorted = false;
+                    }
+                    collision_grid_entries.push_back({key, index});
+                }
         }
-        std::sort(collision_grid_entries.begin(), collision_grid_entries.end(),
-                  [](const CollisionGridEntry &left, const CollisionGridEntry &right) {
-                      return left.cell != right.cell ? left.cell < right.cell
-                                                     : left.instance_index < right.instance_index;
-                  });
+        if (!entries_sorted) {
+            std::sort(collision_grid_entries.begin(), collision_grid_entries.end(),
+                      [](const CollisionGridEntry &left, const CollisionGridEntry &right) {
+                          return left.cell != right.cell ? left.cell < right.cell
+                                                         : left.instance_index < right.instance_index;
+                      });
+        }
         collision_candidate_stamps.resize(collision_instances.size());
         collision_grid_dirty = false;
     }
@@ -3808,8 +4258,13 @@ struct GameSession::Impl {
             indices.clear();
         instance_id_indices.clear();
         instance_id_indices.reserve(instances.size());
+        min_instance_id = std::numeric_limits<int>::max();
+        max_instance_id = std::numeric_limits<int>::min();
         for (std::size_t index = 0; index < instances.size(); ++index) {
-            instance_id_indices.try_emplace(instances[index]->id, index);
+            const int iid = instances[index]->id;
+            instance_id_indices.try_emplace(iid, index);
+            if (iid < min_instance_id) min_instance_id = iid;
+            if (iid > max_instance_id) max_instance_id = iid;
             add_instance_to_object_index(index);
         }
         object_instance_index_dirty = false;
@@ -3851,12 +4306,16 @@ struct GameSession::Impl {
         const std::vector<std::size_t> *object_instances = nullptr;
         if (target >= 0 && static_cast<std::size_t>(target) < object_instance_indices.size())
             object_instances = &object_instance_indices[static_cast<std::size_t>(target)];
-        const auto id = instance_id_indices.find(target);
+        const auto id_it = (target >= min_instance_id && target <= max_instance_id)
+                               ? instance_id_indices.find(target)
+                               : instance_id_indices.end();
+        const bool has_id = id_it != instance_id_indices.end();
+        const std::size_t id_index = has_id ? id_it->second : 0;
         bool id_emitted = false;
         const auto emit_id_if_before = [&](std::size_t index) {
-            if (id != instance_id_indices.end() && !id_emitted && id->second < index) {
+            if (has_id && !id_emitted && id_index < index) {
                 id_emitted = true;
-                return visitor(instances[id->second]);
+                return visitor(instances[id_index]);
             }
             return false;
         };
@@ -3864,13 +4323,13 @@ struct GameSession::Impl {
             for (const auto index : *object_instances) {
                 if (emit_id_if_before(index))
                     return true;
-                if (id != instance_id_indices.end() && index == id->second)
+                if (has_id && index == id_index)
                     id_emitted = true;
                 if (visitor(instances[index]))
                     return true;
             }
         }
-        if (id != instance_id_indices.end() && !id_emitted && visitor(instances[id->second]))
+        if (has_id && !id_emitted && visitor(instances[id_index]))
             return true;
         return false;
     }
@@ -3920,25 +4379,29 @@ struct GameSession::Impl {
         const std::vector<std::size_t> *object_instances = nullptr;
         if (target >= 0 && static_cast<std::size_t>(target) < object_instance_indices.size())
             object_instances = &object_instance_indices[static_cast<std::size_t>(target)];
-        const auto id = instance_id_indices.find(target);
+        const auto id_it = (target >= min_instance_id && target <= max_instance_id)
+                               ? instance_id_indices.find(target)
+                               : instance_id_indices.end();
+        const bool has_id = id_it != instance_id_indices.end();
+        const std::size_t id_index = has_id ? id_it->second : 0;
         bool id_emitted = false;
         if (object_instances) {
             for (const auto index : *object_instances) {
-                if (id != instance_id_indices.end() && !id_emitted && id->second < index) {
+                if (has_id && !id_emitted && id_index < index) {
                     id_emitted = true;
-                    const auto &inst = instances[id->second];
+                    const auto &inst = instances[id_index];
                     if (inst->alive && !inst->deactivated && cb(inst, ctx))
                         return true;
                 }
-                if (id != instance_id_indices.end() && index == id->second)
+                if (has_id && index == id_index)
                     id_emitted = true;
                 const auto &inst = instances[index];
                 if (inst->alive && !inst->deactivated && cb(inst, ctx))
                     return true;
             }
         }
-        if (id != instance_id_indices.end() && !id_emitted) {
-            const auto &inst = instances[id->second];
+        if (has_id && !id_emitted) {
+            const auto &inst = instances[id_index];
             if (inst->alive && !inst->deactivated && cb(inst, ctx))
                 return true;
         }
@@ -4249,7 +4712,7 @@ struct GameSession::Impl {
             throw Error(ErrorKind::vm, "room ID out of range");
         if (depth == 0) {
 #if REGML_DSI
-            if (linked.lazy_programs && linked.decoded_program_bytes > 768 * 1024)
+            if (linked.lazy_programs && linked.decoded_program_bytes > 4 * 1024 * 1024)
                 linked.release_programs();
 #else
             linked.release_programs();
@@ -4282,6 +4745,7 @@ struct GameSession::Impl {
                 unregister_instance_store(i);
             return remove;
         });
+        ++store_death_epoch;
         bump_shared_cache_generation();
 #if REGML_LOW_MEMORY
         // only the current room needs its placements, views, and tiles loaded
@@ -4289,7 +4753,7 @@ struct GameSession::Impl {
             auto &previous_room = rooms[static_cast<std::size_t>(current_room)];
             std::vector<Placement>{}.swap(previous_room.instances);
             std::vector<RoomLayer>{}.swap(previous_room.layers);
-            std::unordered_map<int, std::size_t>{}.swap(previous_room.layer_indices);
+            FlatMap<int, std::size_t>{}.swap(previous_room.layer_indices);
             VariableStore{}.swap(previous_room.views);
             std::vector<Background>{}.swap(previous_room.backgrounds);
             std::vector<Tile>{}.swap(previous_room.tiles);
@@ -4391,6 +4855,22 @@ struct GameSession::Impl {
         std::cout << "Entered room " << id << ": " << room.name << " (" << instances.size() << " instances)"
                   << std::endl;
     }
+    [[gnu::always_inline]] static inline bool itcm_scalar_num(const Value &v, double &out) noexcept {
+        if (v.is_int32()) { out = static_cast<double>(v.as_int32()); return true; }
+        if (v.is_double()) { out = v.as_double(); return true; }
+        if (v.is_bool()) { out = v.as_bool() ? 1.0 : 0.0; return true; }
+        return false;
+    }
+    [[gnu::always_inline]] static inline Value *itcm_lookup_cached(
+        VmScratch &scratch, std::uint32_t var_gen, std::uint32_t sym_id,
+        VariableStore *target_store, std::uint32_t engine_gen, bool check_engine = false) noexcept {
+        const auto &vc = scratch.variable_cache[sym_id & 255U];
+        if (vc.generation == var_gen && vc.symbol == sym_id && vc.store == target_store && vc.value != nullptr &&
+            vc.store_generation == target_store->generation() &&
+            (!check_engine || vc.engine_size == engine_gen))
+            return vc.value;
+        return nullptr;
+    }
 #if REGML_DSI
     [[gnu::section(".itcm"), gnu::noinline, gnu::target("arm")]]
 #endif
@@ -4422,10 +4902,7 @@ struct GameSession::Impl {
         const std::uint32_t var_gen = scratch.variable_cache_generation;
 
         auto scalar_num = [](const Value &v, double &out) noexcept -> bool {
-            if (v.is_int32()) { out = static_cast<double>(v.as_int32()); return true; }
-            if (v.is_double()) { out = v.as_double(); return true; }
-            if (v.is_bool()) { out = v.as_bool() ? 1.0 : 0.0; return true; }
-            return false;
+            return itcm_scalar_num(v, out);
         };
 
         auto small_int = [](const Value &v, int &out) noexcept -> bool {
@@ -4442,11 +4919,7 @@ struct GameSession::Impl {
 
         auto lookup_cached_var = [&](std::uint32_t sym_id, VariableStore *target_store,
                                      bool check_engine = false) noexcept -> Value * {
-            const auto &vc = scratch.variable_cache[sym_id & 255U];
-            if (vc.generation == var_gen && vc.symbol == sym_id && vc.store == target_store && vc.value != nullptr &&
-                (!check_engine || vc.engine_size == static_cast<std::uint32_t>(engine.size())))
-                return vc.value;
-            return nullptr;
+            return itcm_lookup_cached(scratch, var_gen, sym_id, target_store, engine.generation(), check_engine);
         };
         auto get_var = [&](std::uint32_t sym_id, VariableStore *target_store, Instance *target_inst,
                            bool create, bool check_engine) -> Value * {
@@ -4457,16 +4930,16 @@ struct GameSession::Impl {
             if (resolved) {
                 scratch.variable_cache[sym_id & 255U] = {
                     target_store, resolved, sym_id, var_gen,
-                    static_cast<std::uint32_t>(engine.size())};
+                    engine.generation(), target_store->generation()};
             }
             return resolved;
         };
         auto get_engine_indexed = [&](std::uint32_t sym_id, int index, bool create) -> Value * {
-            const auto engine_size = static_cast<std::uint32_t>(engine.size());
+            const auto engine_gen = engine.generation();
             auto &entry = scratch.flat_cache
                 [((sym_id * 2654435761U) ^ (static_cast<std::uint32_t>(index) * 40503U)) & 127U];
             if (entry.value && entry.symbol == sym_id && entry.index == index &&
-                entry.engine_size == engine_size)
+                entry.engine_size == engine_gen)
                 return entry.value;
             const auto base = linked.variables[sym_id].name;
             std::string key;
@@ -4484,7 +4957,7 @@ struct GameSession::Impl {
             else if (create)
                 value = &engine.emplace(key, Value{}).first->second;
             if (value)
-                entry = {value, sym_id, index, static_cast<std::uint32_t>(engine.size())};
+                entry = {value, sym_id, index, engine.generation()};
             return value;
         };
         auto missing_default = [&](const VarMeta &vm, std::uint32_t sym_id) -> Value {
@@ -4504,17 +4977,18 @@ struct GameSession::Impl {
                 *inst->builtin_by_id(vm.builtin_field) = value;
                 if (vm.is_physics_sync()) {
                     if (name == "speed" || name == "direction") {
-                        const double rad = value_number(inst->v_direction) * 3.141592653589793 / 180.0;
+                        double c = 1.0, s = 0.0;
+                        fast_sincos_deg(value_number(inst->v_direction), c, s);
                         const double spd = value_number(inst->v_speed);
-                        inst->v_hspeed = spd * std::cos(rad);
-                        inst->v_vspeed = -spd * std::sin(rad);
+                        inst->v_hspeed = spd * c;
+                        inst->v_vspeed = -spd * s;
                     } else if (name == "hspeed" || name == "vspeed") {
                         update_polar_from_velocity(value_number(inst->v_hspeed), value_number(inst->v_vspeed),
                                                    inst->v_speed, inst->v_direction);
                     }
                 }
                 if (vm.is_geometry_or_depth()) {
-                    note_instance_geometry_write(&inst->vars, name);
+                    note_instance_geometry_write_inst(inst, name);
                     if (vm.builtin_field == BuiltinField::depth)
                         inst->manual_depth = true;
                     else if (vm.builtin_field == BuiltinField::layer)
@@ -4628,6 +5102,46 @@ struct GameSession::Impl {
             }
             return false;
         };
+        auto fast_read_scoped = [&](std::uint32_t sym_id, int scope, const VarMeta &vm,
+                                    Value &out) -> bool {
+            if (scope == -1 && self) {
+                if (vm.builtin_field != BuiltinField::none) {
+                    out = *self->builtin_by_id(vm.builtin_field);
+                    return true;
+                }
+                if (!vm.is_engine() && !vm.local_name) {
+                    if (const Value *vp = itcm_lookup_cached(scratch, var_gen, sym_id, &self->vars,
+                                                             engine.generation(), true)) {
+                        out = *vp;
+                        return true;
+                    }
+                }
+            } else if (scope == -5) {
+                if (const Value *vp = itcm_lookup_cached(scratch, var_gen, sym_id, &globals, 0, false)) {
+                    out = *vp;
+                    return true;
+                }
+            }
+            return read_scope_value(sym_id, scope, vm, out);
+        };
+        auto fast_write_scoped = [&](std::uint32_t sym_id, int scope, const VarMeta &vm,
+                                     const Value &value) -> bool {
+            if (scope == -1 && self) {
+                if (vm.builtin_field == BuiltinField::none && !vm.is_engine() && !vm.local_name) {
+                    if (Value *vp = itcm_lookup_cached(scratch, var_gen, sym_id, &self->vars,
+                                                       engine.generation(), true)) {
+                        *vp = value;
+                        return true;
+                    }
+                }
+            } else if (scope == -5) {
+                if (Value *vp = itcm_lookup_cached(scratch, var_gen, sym_id, &globals, 0, false)) {
+                    *vp = value;
+                    return true;
+                }
+            }
+            return write_scope_value(sym_id, scope, vm, value);
+        };
         auto slot_present = [&](std::uint16_t slot) noexcept -> bool {
             return slot < VmScratch::kMaxLocalSlots &&
                    (local_slot_present[slot >> 6] & (std::uint64_t{1} << (slot & 63))) != 0;
@@ -4657,10 +5171,210 @@ struct GameSession::Impl {
             return value;
         };
 
+        const auto *super_arr = exec_meta.super_ops.size() == n_ins ? exec_meta.super_ops.data() : nullptr;
         while (instruction_index < n_ins) {
-            if ((event_budget & 63U) == 0 && event_budget > 20'000'000) {
-                pc = ins_arr[instruction_index].offset;
-                throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+            if (super_arr) {
+                const auto &sup = super_arr[instruction_index];
+                if (sup.kind != ProgramExecMeta::SuperOp::Kind::none) {
+                    using SK = ProgramExecMeta::SuperOp::Kind;
+                    if (sup.kind == SK::push_i32_pop_local) {
+                        local_slots[sup.dst_slot] = sup.imm;
+                        slot_mark_present(sup.dst_slot);
+                        instruction_index += 2;
+                        executed_in_code += 2;
+                        event_budget += 2;
+                        continue;
+                    }
+                    if (sup.kind == SK::push_local_pop_local) {
+                        local_slots[sup.dst_slot] =
+                            slot_present(sup.src_slot) ? local_slots[sup.src_slot] : Value{std::int32_t{0}};
+                        slot_mark_present(sup.dst_slot);
+                        instruction_index += 2;
+                        executed_in_code += 2;
+                        event_budget += 2;
+                        continue;
+                    }
+                    if (sup.kind == SK::push_local_push_i32_addsub_pop) {
+                        const bool present = slot_present(sup.src_slot);
+                        if (!present || local_slots[sup.src_slot].is_int32()) {
+                            const std::int32_t ia = present ? local_slots[sup.src_slot].as_int32() : 0;
+                            Value res;
+                            const Opcode aop = (sup.aux == 1) ? Opcode::sub : Opcode::add;
+                            if (fast_i32_arith(aop, ia, sup.imm, res)) {
+                                local_slots[sup.dst_slot] = res;
+                                slot_mark_present(sup.dst_slot);
+                                instruction_index += 4;
+                                executed_in_code += 4;
+                                event_budget += 4;
+                                continue;
+                            }
+                        }
+                    } else if (sup.kind == SK::push_local_push_i32_cmp_branch) {
+                        const bool present = slot_present(sup.src_slot);
+                        if (!present || local_slots[sup.src_slot].is_int32()) {
+                            const std::int32_t ia = present ? local_slots[sup.src_slot].as_int32() : 0;
+                            const std::int32_t ib = sup.imm;
+                            const auto c = sup.aux & 0x0fU;
+                            const bool cmp_res = (c == 1 ? ia < ib : c == 2 ? ia <= ib : c == 3 ? ia == ib :
+                                                  c == 4 ? ia != ib : c == 5 ? ia >= ib : ia > ib);
+                            const bool take = (sup.aux & 0x80U) ? cmp_res : !cmp_res;
+                            executed_in_code += 4;
+                            event_budget += 4;
+                            if (take && sup.target >= n_ins) {
+                                out_result = std::monostate{};
+                                return true;
+                            }
+                            if (take && sup.target <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                                pc = ins_arr[instruction_index].offset;
+                                throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                            }
+                            instruction_index = take ? sup.target : (instruction_index + 4);
+                            continue;
+                        }
+                    } else if (sup.kind == SK::push_local_push_i32 && stack.size() + 2 <= 4096) {
+                        if (slot_present(sup.src_slot))
+                            stack.push_back(local_slots[sup.src_slot]);
+                        else
+                            stack.emplace_back(std::int32_t{0});
+                        stack.emplace_back(sup.imm);
+                        stack_types.push_back(DataType::variable);
+                        stack_types.push_back(static_cast<DataType>(sup.aux));
+                        instruction_index += 2;
+                        executed_in_code += 2;
+                        event_budget += 2;
+                        continue;
+                    } else if (sup.kind == SK::push_i32_pop_var) {
+                        if (fast_write_scoped(sup.dst_slot, (sup.aux & 1U) ? -5 : -1,
+                                              vm_arr[sup.dst_slot], Value{sup.imm})) {
+                            instruction_index += 2;
+                            executed_in_code += 2;
+                            event_budget += 2;
+                            continue;
+                        }
+                    } else if (sup.kind == SK::push_var_pop_var) {
+                        Value v;
+                        if (fast_read_scoped(sup.src_slot, (sup.aux & 1U) ? -5 : -1,
+                                             vm_arr[sup.src_slot], v) &&
+                            fast_write_scoped(sup.dst_slot, (sup.aux & 2U) ? -5 : -1,
+                                              vm_arr[sup.dst_slot], v)) {
+                            instruction_index += 2;
+                            executed_in_code += 2;
+                            event_budget += 2;
+                            continue;
+                        }
+                    } else if (sup.kind == SK::push_var_push_i32_addsub_pop) {
+                        Value lhs;
+                        if (fast_read_scoped(sup.src_slot, (sup.aux & 2U) ? -5 : -1,
+                                             vm_arr[sup.src_slot], lhs) && lhs.is_int32()) {
+                            Value res;
+                            if (fast_i32_arith((sup.aux & 1U) ? Opcode::sub : Opcode::add,
+                                               lhs.as_int32(), sup.imm, res) &&
+                                fast_write_scoped(sup.dst_slot, (sup.aux & 4U) ? -5 : -1,
+                                                  vm_arr[sup.dst_slot], res)) {
+                                instruction_index += 4;
+                                executed_in_code += 4;
+                                event_budget += 4;
+                                continue;
+                            }
+                        }
+                    } else if (sup.kind == SK::push_var_push_i32_cmp_branch) {
+                        Value lhs;
+                        if (fast_read_scoped(sup.src_slot, (sup.aux & 0x40U) ? -5 : -1,
+                                             vm_arr[sup.src_slot], lhs) && lhs.is_int32()) {
+                            const std::int32_t ia = lhs.as_int32();
+                            const std::int32_t ib = sup.imm;
+                            const auto c = sup.aux & 0x0fU;
+                            const bool cmp_res = (c == 1 ? ia < ib : c == 2 ? ia <= ib : c == 3 ? ia == ib :
+                                                  c == 4 ? ia != ib : c == 5 ? ia >= ib : ia > ib);
+                            const bool take = (sup.aux & 0x80U) ? cmp_res : !cmp_res;
+                            executed_in_code += 4;
+                            event_budget += 4;
+                            if (take && sup.target >= n_ins) {
+                                out_result = std::monostate{};
+                                return true;
+                            }
+                            if (take && sup.target <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                                pc = ins_arr[instruction_index].offset;
+                                throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                            }
+                            instruction_index = take ? sup.target : (instruction_index + 4);
+                            continue;
+                        }
+                    } else if (sup.kind == SK::push_local_push_str_cmp_branch) {
+                        const bool present = slot_present(sup.src_slot);
+                        if (present) {
+                            const Value &lv = local_slots[sup.src_slot];
+                            const std::uint64_t lb = lv.raw_bits();
+                            const auto c = sup.aux & 0x0fU;
+                            const bool is_byte_lit = (sup.aux & 0x40U) != 0U;
+                            constexpr std::uint32_t kPkgCharHi =
+                                static_cast<std::uint32_t>((Value::kNanBoxPrefix | Value::kTagImm | Value::kImmPkgCharSubtag) >> 32);
+                            if (is_byte_lit && static_cast<std::uint32_t>(lb >> 32) == kPkgCharHi) {
+                                const unsigned ch = static_cast<unsigned char>(lb);
+                                if (sup.dst_slot != ProgramExecMeta::kNoLocalSlot && ch < 128U) {
+                                    const auto &chain = exec_meta.str_chains[sup.dst_slot];
+                                    const std::uint64_t word = (ch < 64U) ? chain.mask_lo : chain.mask_hi;
+                                    if (((word >> (ch & 63U)) & std::uint64_t{1}) == 0U) {
+                                        executed_in_code += chain.insns_skipped;
+                                        event_budget += chain.insns_skipped;
+                                        if (chain.skip_target >= n_ins) {
+                                            out_result = std::monostate{};
+                                            return true;
+                                        }
+                                        instruction_index = chain.skip_target;
+                                        continue;
+                                    }
+                                }
+                                const bool eq = (ch == static_cast<unsigned>(sup.imm));
+                                const bool cmp_res = (c == 3) ? eq : !eq;
+                                const bool take = (sup.aux & 0x80U) ? cmp_res : !cmp_res;
+                                executed_in_code += 4;
+                                event_budget += 4;
+                                if (take && sup.target >= n_ins) {
+                                    out_result = std::monostate{};
+                                    return true;
+                                }
+                                if (take && sup.target <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                                    pc = ins_arr[instruction_index].offset;
+                                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                                }
+                                instruction_index = take ? sup.target : (instruction_index + 4);
+                                continue;
+                            }
+                            if (value_is_string(lv)) {
+                                const std::string_view a = value_string_view(lv);
+                                bool cmp_res = false;
+                                if (is_byte_lit) {
+                                    const bool eq = (a.size() == 1 &&
+                                                     static_cast<unsigned char>(a[0]) == static_cast<unsigned>(sup.imm));
+                                    cmp_res = (c == 3) ? eq : !eq;
+                                } else {
+                                    const std::string_view b = package.string_at(static_cast<std::uint32_t>(sup.imm));
+                                    if (a.size() == 1 && b.size() == 1 && (c == 3 || c == 4)) {
+                                        cmp_res = (c == 3) ? (a[0] == b[0]) : (a[0] != b[0]);
+                                    } else {
+                                        const int cr = a.compare(b);
+                                        cmp_res = (c == 1 ? cr < 0 : c == 2 ? cr <= 0 : c == 3 ? cr == 0 :
+                                                   c == 4 ? cr != 0 : c == 5 ? cr >= 0 : cr > 0);
+                                    }
+                                }
+                                const bool take = (sup.aux & 0x80U) ? cmp_res : !cmp_res;
+                                executed_in_code += 4;
+                                event_budget += 4;
+                                if (take && sup.target >= n_ins) {
+                                    out_result = std::monostate{};
+                                    return true;
+                                }
+                                if (take && sup.target <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                                    pc = ins_arr[instruction_index].offset;
+                                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                                }
+                                instruction_index = take ? sup.target : (instruction_index + 4);
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             const auto &ins = ins_arr[instruction_index];
             const auto opcode = ins.opcode();
@@ -4681,8 +5395,26 @@ struct GameSession::Impl {
                         const bool argument_array_ok = vm.local_name && array_base_name == "argument";
                         int index = 0, scope = 0;
                         const auto sz = stack.size();
+                        if (vm.alarm_array) {
+                            if (!small_int(stack[sz - 1], index) || index < 0 || index >= 12 ||
+                                !small_int(stack[sz - 2], scope))
+                                return bail();
+                            Instance *ai = (scope == -1 || scope == -6) ? self.get()
+                                         : (scope == -2) ? other.get() : nullptr;
+                            if (!ai)
+                                return bail();
+                            stack[sz - 2] = ai->v_alarm[index];
+                            stack.pop_back();
+                            stack_types.pop_back();
+                            stack_types.back() = DataType::variable;
+                            current_stack_type = DataType::variable;
+                            ++instruction_index;
+                            ++executed_in_code;
+                            ++event_budget;
+                            continue;
+                        }
                         if (vm.read_side_effect() || (vm.is_argument() && !argument_array_ok) ||
-                            vm.is_engine() || vm.special_read || vm.alarm_array ||
+                            vm.is_engine() || vm.special_read ||
                             !small_int(stack[sz - 1], index) || index < 0 ||
                             index >= 32000 * 32000 || !small_int(stack[sz - 2], scope) ||
                             scope == -9 || scope == -16)
@@ -4774,8 +5506,10 @@ struct GameSession::Impl {
                             if (!base->is_array() || !base->raw_array())
                                 return bail();
                             const auto &arr = *base->raw_array();
-                            const auto len_it = arr.row_lengths.find(index / 32000);
-                            if (len_it == arr.row_lengths.end() || index % 32000 >= len_it->second) {
+                            const std::int32_t row = (index < 32000) ? 0 : (index / 32000);
+                            const std::int32_t col = (index < 32000) ? index : (index % 32000);
+                            const auto len_it = arr.row_lengths.find(row);
+                            if (len_it == arr.row_lengths.end() || col >= len_it->second) {
                                 dst = std::monostate{};
                             } else if (const Value *elem = arr.elements.find(index)) {
                                 dst = *elem;
@@ -4891,8 +5625,14 @@ struct GameSession::Impl {
                             break;
                         }
                         case VarMeta::sp_undefined:
+                            result = std::monostate{};
+                            break;
                         case VarMeta::sp_instance_count:
+                            result = static_cast<std::int32_t>(instances.size());
+                            break;
                         case VarMeta::sp_infinity:
+                            result = std::numeric_limits<double>::infinity();
+                            break;
                         default:
                             ok = false;
                             break;
@@ -4927,7 +5667,7 @@ struct GameSession::Impl {
                         }
                     } else {
                         Value result;
-                        if (!read_scope_value(sym, scope, vm, result))
+                        if (!fast_read_scoped(sym, scope, vm, result))
                             return bail();
                         stack.push_back(std::move(result));
                     }
@@ -4948,11 +5688,11 @@ struct GameSession::Impl {
                     current_stack_type = ins.type1;
                 } else if (ins.immediate_kind == Instruction::ImmediateKind::real64 ||
                            ins.immediate_kind == Instruction::ImmediateKind::real32) {
-                    stack.emplace_back(ins.immediate_real());
+                    stack.emplace_back(narrow_real_to_value(ins.immediate_real()));
                     stack_types.push_back(ins.type1);
                     current_stack_type = ins.type1;
                 } else if (ins.immediate_kind == Instruction::ImmediateKind::int64) {
-                    stack.emplace_back(static_cast<double>(ins.immediate_i64()));
+                    stack.emplace_back(narrow_i64_to_value(ins.immediate_i64()));
                     stack_types.push_back(ins.type1);
                     current_stack_type = ins.type1;
                 } else {
@@ -4968,7 +5708,34 @@ struct GameSession::Impl {
                 const auto sym = ins.symbol_id;
                 if (ins.type1 != DataType::int16 && kind == 0 && sym < vm_count && stack.size() >= 3) {
                     const auto &vm = vm_arr[sym];
-                    if (vm.write_side_effect() || vm.is_engine() || vm.alarm_array)
+                    if (vm.alarm_array) {
+                        const auto sz = stack.size();
+                        const bool value_below = (ins.type1 == DataType::variable);
+                        Value &val = stack[value_below ? sz - 3 : sz - 1];
+                        const Value &scope_val = stack[value_below ? sz - 2 : sz - 3];
+                        const Value &idx_val = stack[value_below ? sz - 1 : sz - 2];
+                        int index = 0, scope = 0;
+                        if (!small_int(idx_val, index) || index < 0 || index >= 12 ||
+                            !small_int(scope_val, scope))
+                            return bail();
+                        Instance *ai = (scope == -1 || scope == -6) ? self.get()
+                                     : (scope == -2) ? other.get() : nullptr;
+                        if (!ai)
+                            return bail();
+                        ai->v_alarm[index] = std::move(val);
+                        ai->active_alarm_mask |= (1u << index);
+                        stack.pop_back();
+                        stack.pop_back();
+                        stack.pop_back();
+                        stack_types.pop_back();
+                        stack_types.pop_back();
+                        stack_types.pop_back();
+                        ++instruction_index;
+                        ++executed_in_code;
+                        ++event_budget;
+                        break;
+                    }
+                    if (vm.write_side_effect() || vm.is_engine())
                         return bail();
                     const auto sz = stack.size();
                     const bool value_below = (ins.type1 == DataType::variable);
@@ -5050,8 +5817,10 @@ struct GameSession::Impl {
                         *base = arr_ptr;
                     }
                     arr_ptr->elements[index] = std::move(val);
-                    auto &length = arr_ptr->row_lengths[index / 32000];
-                    length = std::max<std::int32_t>(length, static_cast<std::int32_t>(index % 32000 + 1));
+                    const std::int32_t row = (index < 32000) ? 0 : (index / 32000);
+                    const std::int32_t col = (index < 32000) ? index : (index % 32000);
+                    auto &length = arr_ptr->row_lengths[row];
+                    length = std::max<std::int32_t>(length, col + 1);
                     stack.pop_back();
                     stack.pop_back();
                     stack.pop_back();
@@ -5112,7 +5881,7 @@ struct GameSession::Impl {
                         return bail();
                     }
                 } else {
-                    if (!write_scope_value(sym, scope, vm, stack.back()))
+                    if (!fast_write_scoped(sym, scope, vm, stack.back()))
                         return bail();
                     stack.pop_back();
                     stack_types.pop_back();
@@ -5132,12 +5901,52 @@ struct GameSession::Impl {
                 break;
             }
             case Opcode::dup: {
-                if (ins.type1 == DataType::int16 || ins.extra() != 0 || (ins.comparison() & 0x7f) != 0 ||
-                    stack.empty() || stack.size() >= 4096) {
-                    { return bail(); }
+                if (stack.empty() || stack.size() >= 4096) {
+                    return bail();
                 }
-                stack.push_back(stack.back());
-                stack_types.push_back(stack_types.back());
+                const auto swap_size = static_cast<std::size_t>((ins.comparison() & 0x7f) >> 3);
+                const auto extra = static_cast<std::size_t>(ins.extra());
+                if (ins.type1 == DataType::int16 || swap_size != 0 || extra > 3) {
+                    return bail();
+                }
+                if (extra == 0) {
+                    stack.push_back(stack.back());
+                    stack_types.push_back(stack_types.back());
+                } else {
+                    const auto type_size = [](DataType value) noexcept -> std::size_t {
+                        switch (value) {
+                        case DataType::real:
+                        case DataType::int64:
+                            return 8;
+                        case DataType::float32:
+                        case DataType::int32:
+                        case DataType::boolean:
+                        case DataType::string:
+                        case DataType::int16:
+                            return 4;
+                        case DataType::variable:
+                            return 16;
+                        }
+                        return 0;
+                    };
+                    std::size_t bytes = (extra + 1) * type_size(ins.type1);
+                    std::size_t dup_count = 0;
+                    while (bytes > 0 && dup_count < stack.size()) {
+                        const auto sz = type_size(stack_types[stack.size() - dup_count - 1]);
+                        if (sz == 0)
+                            return bail();
+                        bytes = (sz >= bytes) ? 0 : (bytes - sz);
+                        ++dup_count;
+                    }
+                    if (bytes != 0 || dup_count > 4096 - stack.size())
+                        return bail();
+                    const std::size_t first = stack.size() - dup_count;
+                    const std::size_t orig = stack.size();
+                    for (std::size_t i = first; i < orig; ++i) {
+                        stack.push_back(stack[i]);
+                        stack_types.push_back(stack_types[i]);
+                    }
+                }
                 ++instruction_index;
                 ++executed_in_code;
                 ++event_budget;
@@ -5249,7 +6058,7 @@ struct GameSession::Impl {
                 const auto &l = stack[sz - 2];
                 const auto &r = stack[sz - 1];
                 if (l.is_int32() && r.is_int32()) {
-                    const std::int64_t ia = l.as_int32(), ib = r.as_int32();
+                    const std::int32_t ia = l.as_int32(), ib = r.as_int32();
                     if (opcode == Opcode::cmp) {
                         const auto c = ins.comparison();
                         const bool res = (c == 1 ? ia < ib : c == 2 ? ia <= ib : c == 3 ? ia == ib :
@@ -5264,21 +6073,36 @@ struct GameSession::Impl {
                         ++event_budget;
                         break;
                     }
-                    if (opcode == Opcode::add || opcode == Opcode::sub || opcode == Opcode::mul) {
-                        const std::int64_t res = (opcode == Opcode::add) ? (ia + ib)
-                                               : (opcode == Opcode::sub) ? (ia - ib)
-                                                                         : (ia * ib);
-                        if (res >= INT32_MIN && res <= INT32_MAX) {
-                            stack.pop_back();
-                            stack_types.pop_back();
-                            stack.back() = static_cast<std::int32_t>(res);
-                            stack_types.back() = DataType::variable;
-                            current_stack_type = DataType::variable;
-                            ++instruction_index;
-                            ++executed_in_code;
-                            ++event_budget;
-                            break;
-                        }
+                    Value res;
+                    if (fast_i32_arith(opcode, ia, ib, res)) {
+                        stack.pop_back();
+                        stack_types.pop_back();
+                        stack.back() = res;
+                        stack_types.back() = DataType::variable;
+                        current_stack_type = DataType::variable;
+                        ++instruction_index;
+                        ++executed_in_code;
+                        ++event_budget;
+                        break;
+                    }
+                }
+                if (opcode == Opcode::cmp) {
+                    constexpr std::uint32_t kPkgCharHi =
+                        static_cast<std::uint32_t>((Value::kNanBoxPrefix | Value::kTagImm | Value::kImmPkgCharSubtag) >> 32);
+                    const std::uint64_t lb = l.raw_bits(), rb = r.raw_bits();
+                    const auto cmp = ins.comparison();
+                    if (static_cast<std::uint32_t>(lb >> 32) == kPkgCharHi &&
+                        static_cast<std::uint32_t>(rb >> 32) == kPkgCharHi && (cmp == 3 || cmp == 4)) {
+                        const bool eq = (static_cast<std::uint32_t>(lb) == static_cast<std::uint32_t>(rb));
+                        stack.pop_back();
+                        stack_types.pop_back();
+                        stack.back() = (cmp == 3) ? eq : !eq;
+                        stack_types.back() = DataType::boolean;
+                        current_stack_type = DataType::boolean;
+                        ++instruction_index;
+                        ++executed_in_code;
+                        ++event_budget;
+                        break;
                     }
                 }
                 if (value_is_string(l) && value_is_string(r)) {
@@ -5302,14 +6126,19 @@ struct GameSession::Impl {
                         break;
                     }
                     if (opcode == Opcode::cmp) {
-                        const int c = a.compare(b);
                         const auto cmp = ins.comparison();
-                        const bool res = cmp == 1   ? c < 0
-                                       : cmp == 2   ? c <= 0
-                                       : cmp == 3   ? c == 0
-                                       : cmp == 4   ? c != 0
-                                       : cmp == 5   ? c >= 0
-                                                    : c > 0;
+                        bool res = false;
+                        if (a.size() == 1 && b.size() == 1 && (cmp == 3 || cmp == 4)) {
+                            res = (cmp == 3) ? (a[0] == b[0]) : (a[0] != b[0]);
+                        } else {
+                            const int c = a.compare(b);
+                            res = cmp == 1   ? c < 0
+                                : cmp == 2   ? c <= 0
+                                : cmp == 3   ? c == 0
+                                : cmp == 4   ? c != 0
+                                : cmp == 5   ? c >= 0
+                                             : c > 0;
+                        }
                         stack.pop_back();
                         stack_types.pop_back();
                         stack.back() = res;
@@ -5323,11 +6152,8 @@ struct GameSession::Impl {
                 }
                 double a = 0, b = 0;
                 if (!scalar_num(l, a) || !scalar_num(r, b)) {
-                    if (value_is_string(l))
-                    if (value_is_string(r))
-                    if (l.is_monostate())
-                    if (r.is_monostate())
-                    { return bail(); }
+                    if (value_is_string(l) || value_is_string(r) || l.is_monostate() || r.is_monostate())
+                        return bail();
                 }
                 if ((opcode == Opcode::div || opcode == Opcode::rem || opcode == Opcode::mod) &&
                     b == 0.0)
@@ -5336,7 +6162,14 @@ struct GameSession::Impl {
                 if (opcode == Opcode::add) res = a + b;
                 else if (opcode == Opcode::sub) res = a - b;
                 else if (opcode == Opcode::mul) res = a * b;
-                else if (opcode == Opcode::div) res = a / b;
+                else if (opcode == Opcode::div) {
+                    if (b == 2.0) res = a * 0.5;
+                    else if (b == 4.0) res = a * 0.25;
+                    else if (b == 8.0) res = a * 0.125;
+                    else if (b == 16.0) res = a * 0.0625;
+                    else if (b == -2.0) res = a * -0.5;
+                    else res = a / b;
+                }
                 else if (opcode == Opcode::rem) res = std::trunc(a / b);
                 else if (opcode == Opcode::mod) res = std::fmod(a, b);
                 else res = compare_numbers(a, b, ins.comparison(), comparison_epsilon);
@@ -5359,6 +6192,10 @@ struct GameSession::Impl {
                     ++event_budget;
                     return true;
                 }
+                if (bt <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                    pc = ins_arr[instruction_index].offset;
+                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                }
                 instruction_index = bt;
                 ++executed_in_code;
                 ++event_budget;
@@ -5368,7 +6205,16 @@ struct GameSession::Impl {
             case Opcode::branch_false: {
                 if (stack.empty()) { return bail(); }
                 const auto bt = branch_targets[instruction_index];
-                const bool cond = value_truthy(stack.back());
+                const Value &bv = stack.back();
+                bool cond = false;
+                if (bv.is_bool())
+                    cond = bv.as_bool();
+                else if (bv.is_int32())
+                    cond = bv.as_int32() > 0;
+                else if (bv.is_double())
+                    cond = bv.as_double() > 0.5;
+                else
+                    cond = value_truthy(bv);
                 stack.pop_back();
                 stack_types.pop_back();
                 const bool take = (opcode == Opcode::branch_true) ? cond : !cond;
@@ -5378,18 +6224,84 @@ struct GameSession::Impl {
                     ++event_budget;
                     return true;
                 }
+                if (take && bt <= instruction_index && event_budget > 20'000'000) [[unlikely]] {
+                    pc = ins_arr[instruction_index].offset;
+                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                }
                 instruction_index = take ? bt : (instruction_index + 1);
                 ++executed_in_code;
                 ++event_budget;
                 break;
             }
             case Opcode::call: {
+                if (event_budget > 20'000'000) [[unlikely]] {
+                    pc = ins_arr[instruction_index].offset;
+                    throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
+                }
                 if (ins.symbol_id == Instruction::no_symbol ||
                     static_cast<std::size_t>(ins.symbol_id) >= fn_target_count)
                     return bail();
                 const auto count = static_cast<std::size_t>(ins.word & 0xffff);
                 if (count > stack.size() || stack.size() - count >= 4096)
                     return bail();
+                const auto &target = fn_targets[ins.symbol_id];
+                if (target.builtin == &Impl::builtin_string_char_at && count == 2) {
+                    const Value &sval = stack[stack.size() - 1];
+                    const Value &ival = stack[stack.size() - 2];
+                    if (sval.is_string() && ival.is_int32()) {
+                        const std::string_view sv = sval.as_string_view();
+                        const int raw_idx = ival.as_int32();
+                        const int at = raw_idx > 1 ? raw_idx - 1 : 0;
+                        Value result = (at >= 0 && static_cast<std::size_t>(at) < sv.size())
+                                           ? Value::from_raw_bits(
+                                                 Value::kNanBoxPrefix | Value::kTagImm | Value::kImmPkgCharSubtag |
+                                                 static_cast<unsigned char>(sv[static_cast<std::size_t>(at)]))
+                                           : Value::from_raw_bits(Value::kImmPkgEmpty);
+                        stack.pop_back();
+                        stack_types.pop_back();
+                        stack.back() = std::move(result);
+                        stack_types.back() = DataType::variable;
+                        current_stack_type = DataType::variable;
+                        ++instruction_index;
+                        ++executed_in_code;
+                        ++event_budget;
+                        break;
+                    }
+                } else if (target.builtin == &Impl::builtin_string_length && count == 1) {
+                    const Value &sval = stack.back();
+                    if (sval.is_string()) {
+                        stack.back() = Value(static_cast<std::int32_t>(sval.as_string_view().size()));
+                        stack_types.back() = DataType::variable;
+                        current_stack_type = DataType::variable;
+                        ++instruction_index;
+                        ++executed_in_code;
+                        ++event_budget;
+                        break;
+                    }
+                } else if (target.builtin == &Impl::builtin_ord && count == 1) {
+                    const Value &sval = stack.back();
+                    if (sval.is_string()) {
+                        const std::string_view sv = sval.as_string_view();
+                        stack.back() = Value(static_cast<std::int32_t>(
+                            sv.empty() ? 0 : static_cast<unsigned char>(sv[0])));
+                        stack_types.back() = DataType::variable;
+                        current_stack_type = DataType::variable;
+                        ++instruction_index;
+                        ++executed_in_code;
+                        ++event_budget;
+                        break;
+                    }
+                } else if ((target.builtin == &Impl::builtin_round ||
+                            target.builtin == &Impl::builtin_floor ||
+                            target.builtin == &Impl::builtin_ceil) &&
+                           count == 1 && stack.back().is_int32()) {
+                    stack_types.back() = DataType::variable;
+                    current_stack_type = DataType::variable;
+                    ++instruction_index;
+                    ++executed_in_code;
+                    ++event_budget;
+                    break;
+                }
                 auto &args = scratch.arguments;
                 args.clear();
                 if (args.capacity() < count)
@@ -5400,7 +6312,6 @@ struct GameSession::Impl {
                     stack_types.pop_back();
                 }
                 Value result;
-                const auto &target = fn_targets[ins.symbol_id];
                 if (target.script_code >= 0) {
                     result = execute(target.script_code, self, args, other, struct_self);
                 } else if (target.builtin) {
@@ -5699,7 +6610,7 @@ struct GameSession::Impl {
                     struct_self = environment.saved_struct;
                     --environment_count;
                     environment.choices.clear();
-                    if (environment.choices.capacity() > 64) {
+                    if (environment.choices.capacity() > 256) {
                         std::vector<InstancePtr>{}.swap(environment.choices);
                     }
                     environment.saved.reset();
@@ -5753,8 +6664,8 @@ struct GameSession::Impl {
                 --depth;
 #if REGML_DSI
                 if (linked.lazy_programs &&
-                    ((depth == 0 && linked.decoded_program_bytes > 768 * 1024) ||
-                     linked.decoded_program_bytes > 1024 * 1024))
+                    ((depth == 0 && linked.decoded_program_bytes > 6 * 1024 * 1024) ||
+                     linked.decoded_program_bytes > 8 * 1024 * 1024))
                     linked.release_programs(std::span<const std::size_t>(active_programs.data(), depth));
 #else
                 if (depth == 0)
@@ -5785,7 +6696,7 @@ struct GameSession::Impl {
             const Value self_value = instance_value(self);
             const Value other_value = instance_value(other);
             struct HandleGuard {
-                std::unordered_map<const StructValue *, InstancePtr> &map;
+                FlatMap<const StructValue *, InstancePtr> &map;
                 std::vector<StructPtr> &handles;
                 ~HandleGuard() {
                     for (const auto &handle : handles)
@@ -6120,10 +7031,8 @@ struct GameSession::Impl {
             return std::monostate{};
         auto &scratch = scratch_at(depth - 1);
         auto &locals = scratch.locals;
-        locals.clear();
         if (locals.bucket_count() < 16)
             locals.reserve(16);
-        scratch.local_slot_present.fill(0);
         scratch.local_slot_used = 0;
         struct ScratchGuard {
             VmScratch &scratch;
@@ -6140,7 +7049,7 @@ struct GameSession::Impl {
                 for (std::size_t i = 0; i < scratch.environment_count; ++i) {
                     auto &environment = scratch.environments[i];
                     environment.choices.clear();
-                    if (environment.choices.capacity() > 64)
+                    if (environment.choices.capacity() > 256)
                         std::vector<InstancePtr>{}.swap(environment.choices);
                     environment.saved.reset();
                     environment.saved_other.reset();
@@ -6199,9 +7108,13 @@ struct GameSession::Impl {
             stack.reserve(32);
         if (stack_types.capacity() < 32)
             stack_types.reserve(32);
-        if (++scratch.variable_cache_generation == 0) {
-            scratch.variable_cache.fill({});
-            scratch.variable_cache_generation = 1;
+        if (scratch.variable_cache_death_epoch != store_death_epoch ||
+            scratch.variable_cache_generation == 0) {
+            scratch.variable_cache_death_epoch = store_death_epoch;
+            if (++scratch.variable_cache_generation == 0) {
+                scratch.variable_cache.fill({});
+                scratch.variable_cache_generation = 1;
+            }
         }
         const auto variable_cache_generation = scratch.variable_cache_generation;
         std::size_t pc = package.code().at(static_cast<std::size_t>(code)).entry_offset;
@@ -6266,12 +7179,12 @@ struct GameSession::Impl {
             int code;
             std::size_t insns;
             bool active;
-            std::uint16_t start;
+            std::uint64_t start;
             ~HottestGuard() {
                 if (!active)
                     return;
 #if REGML_DSI
-                const double ms = static_cast<double>(static_cast<std::uint16_t>(TIMER0_DATA - start)) *
+                const double ms = static_cast<double>(dsi_timer_ticks() - start) *
                                   (1000.0 / (static_cast<double>(BUS_CLOCK) / 1024.0));
 #else
                 const double ms = 0.0;
@@ -6286,7 +7199,7 @@ struct GameSession::Impl {
             *this, code, streamed ? 0 : program.instructions.size(),
             profile_tick_timing && !event_stack.empty() && event_stack.back().type == 8,
 #if REGML_DSI
-            profile_tick_timing ? TIMER0_DATA : static_cast<std::uint16_t>(0)
+            profile_tick_timing ? dsi_timer_ticks() : std::uint64_t{0}
 #else
             0
 #endif
@@ -6369,6 +7282,7 @@ struct GameSession::Impl {
                         if (cached.generation == variable_cache_generation && cached.symbol == id &&
                             cached.value) {
                             if (encoded_scope == -7 && cached.store == &locals &&
+                                cached.store_generation == locals.generation() &&
                                 local_slot == ProgramExecMeta::kNoLocalSlot) {
                                 if (writing) {
                                     *cached.value = value;
@@ -6377,7 +7291,9 @@ struct GameSession::Impl {
                                 return *cached.value;
                             }
                             if (!struct_self && self && (encoded_scope == -1 || encoded_scope == -6)) {
-                                if (cached.store == &self->vars && cached.engine_size == engine.size()) {
+                                if (cached.store == &self->vars &&
+                                    cached.store_generation == self->vars.generation() &&
+                                    cached.engine_size == engine.generation()) {
                                     if (writing) {
                                         *cached.value = value;
                                         note_instance_geometry_write(&self->vars, linked.variables[id].name);
@@ -6385,7 +7301,8 @@ struct GameSession::Impl {
                                     }
                                     return *cached.value;
                                 }
-                                if (cached.store == &engine) {
+                                if (cached.store == &engine &&
+                                    cached.store_generation == engine.generation()) {
                                     if (writing) {
                                         *cached.value = value;
                                         return value;
@@ -6549,10 +7466,11 @@ struct GameSession::Impl {
                                     else if (name == "layer")
                                         target_inst->manual_depth = false;
                                     if (name == "speed" || name == "direction") {
-                                        const double rad = value_number(target_inst->v_direction) * 3.141592653589793 / 180.0;
+                                        double c = 1.0, s = 0.0;
+                                        fast_sincos_deg(value_number(target_inst->v_direction), c, s);
                                         const double spd = value_number(target_inst->v_speed);
-                                        target_inst->v_hspeed = spd * std::cos(rad);
-                                        target_inst->v_vspeed = -spd * std::sin(rad);
+                                        target_inst->v_hspeed = spd * c;
+                                        target_inst->v_vspeed = -spd * s;
                                     } else if (name == "hspeed" || name == "vspeed") {
                                         update_polar_from_velocity(value_number(target_inst->v_hspeed),
                                                                    value_number(target_inst->v_vspeed),
@@ -6704,7 +7622,8 @@ struct GameSession::Impl {
                             (store != &engine || (name != "event_type" && name != "event_number"));
                         auto &cached = scratch.variable_cache[id % scratch.variable_cache.size()];
                         const bool cache_hit = cacheable && cached.generation == variable_cache_generation &&
-                                               cached.symbol == id && cached.store == store && cached.value;
+                                               cached.symbol == id && cached.store == store &&
+                                               cached.store_generation == store->generation() && cached.value;
                         const bool cached_store_target =
                             !multi_target && !explicit_struct && !struct_store && !static_store &&
                             (store_inst != nullptr || store == &globals);
@@ -6754,17 +7673,17 @@ struct GameSession::Impl {
                             if (cacheable)
                                 cached = {store, &destination, static_cast<std::uint32_t>(id),
                                           variable_cache_generation,
-                                          static_cast<std::uint32_t>(engine.size())};
+                                          engine.generation(), store->generation()};
                             if (store == &engine && name == "room")
                                 pending_room = number(value);
                             if (!struct_store && !static_store && store != &engine && store != &globals &&
                                 store != &locals) {
                                 if (name == "speed" || name == "direction") {
-                                    const double rad = value_number(store->at("direction")) *
-                                                       3.141592653589793 / 180,
-                                                 speed = value_number(store->at("speed"));
-                                    (*store)["hspeed"] = speed * std::cos(rad);
-                                    (*store)["vspeed"] = -speed * std::sin(rad);
+                                    double c = 1.0, s = 0.0;
+                                    fast_sincos_deg(value_number(store->at("direction")), c, s);
+                                    const double speed = value_number(store->at("speed"));
+                                    (*store)["hspeed"] = speed * c;
+                                    (*store)["vspeed"] = -speed * s;
                                 }
                                 if (name == "hspeed" || name == "vspeed") {
                                     const double h = value_number(store->at("hspeed")),
@@ -6790,7 +7709,7 @@ struct GameSession::Impl {
                             if (found_value && cacheable)
                                 cached = {store, found_value, static_cast<std::uint32_t>(id),
                                           variable_cache_generation,
-                                          static_cast<std::uint32_t>(engine.size())};
+                                          engine.generation(), store->generation()};
                         }
                         if (!found_value && struct_store) {
                             const StructValue *struct_target =
@@ -6836,11 +7755,11 @@ struct GameSession::Impl {
                     else if (ins.immediate_kind == Instruction::ImmediateKind::int32)
                         push(ins.immediate_i32(), ins.type1);
                     else if (ins.immediate_kind == Instruction::ImmediateKind::real64)
-                        push(ins.immediate_real(), ins.type1);
+                        push(narrow_real_to_value(ins.immediate_real()), ins.type1);
                     else if (ins.immediate_kind == Instruction::ImmediateKind::real32)
-                        push(ins.immediate_real(), ins.type1);
+                        push(narrow_real_to_value(ins.immediate_real()), ins.type1);
                     else if (ins.immediate_kind == Instruction::ImmediateKind::int64)
-                        push(static_cast<double>(ins.immediate_i64()), ins.type1);
+                        push(narrow_i64_to_value(ins.immediate_i64()), ins.type1);
                     else
                         throw Error(ErrorKind::unsupported, "unsupported native push");
                     break;
@@ -7083,6 +8002,20 @@ struct GameSession::Impl {
                         }
                         push(ins.comparison() == 3 ? equal : !equal);
                         break;
+                    }
+                    if (left.is_int32() && right.is_int32()) {
+                        const std::int32_t ia = left.as_int32(), ib = right.as_int32();
+                        if (opcode == Opcode::cmp) {
+                            const auto c = ins.comparison();
+                            push(c == 1 ? ia < ib : c == 2 ? ia <= ib : c == 3 ? ia == ib :
+                                 c == 4 ? ia != ib : c == 5 ? ia >= ib : ia > ib);
+                            break;
+                        }
+                        Value fast_res;
+                        if (fast_i32_arith(opcode, ia, ib, fast_res)) {
+                            push(fast_res);
+                            break;
+                        }
                     }
                     const double a = value_number(left), b = value_number(right);
                     switch (opcode) {
@@ -7946,7 +8879,10 @@ struct GameSession::Impl {
     Value builtin_string_char_at(std::string_view, std::span<const Value> args, const InstancePtr &,
                                  const InstancePtr &, const StructPtr &) {
         return builtin_with_text(args, 0, [&](std::string_view str) -> Value {
-            const int at = std::max(0, static_cast<int>(builtin_arg_number(args, 1)) - 1);
+            const int raw_idx = (args.size() > 1 && args[1].is_int32())
+                                    ? args[1].as_int32()
+                                    : static_cast<int>(builtin_arg_number(args, 1));
+            const int at = raw_idx > 1 ? raw_idx - 1 : 0;
             if (at < 0 || static_cast<std::size_t>(at) >= str.size())
                 return PackageString{std::string_view{}};
             const unsigned char ch = static_cast<unsigned char>(str[static_cast<std::size_t>(at)]);
@@ -7989,7 +8925,7 @@ struct GameSession::Impl {
     Value builtin_string_length(std::string_view, std::span<const Value> args, const InstancePtr &,
                                 const InstancePtr &, const StructPtr &) {
         return builtin_with_text(args, 0, [](std::string_view str) -> Value {
-            return static_cast<double>(str.size());
+            return static_cast<std::int32_t>(str.size());
         });
     }
     Value builtin_string_width(std::string_view, std::span<const Value> args, const InstancePtr &,
@@ -8010,7 +8946,11 @@ struct GameSession::Impl {
     }
     Value builtin_chr(std::string_view, std::span<const Value> args, const InstancePtr &, const InstancePtr &,
                       const StructPtr &) {
-        return std::string(1, static_cast<char>(static_cast<int>(builtin_arg_number(args, 0))));
+        const unsigned char ch = static_cast<unsigned char>(static_cast<int>(builtin_arg_number(args, 0)));
+        if (ch < 128) {
+            return Value::from_raw_bits(Value::kNanBoxPrefix | Value::kTagImm | Value::kImmPkgCharSubtag | ch);
+        }
+        return std::string(1, static_cast<char>(ch));
     }
     Value builtin_round(std::string_view, std::span<const Value> args, const InstancePtr &, const InstancePtr &,
                         const StructPtr &) {
@@ -8018,7 +8958,10 @@ struct GameSession::Impl {
             if (const auto iv = value_get_if<std::int32_t>(&args[0]))
                 return *iv;
         }
-        return std::nearbyint(builtin_arg_number(args, 0));
+        const double r = std::nearbyint(builtin_arg_number(args, 0));
+        if (std::isfinite(r) && r >= -2147483648.0 && r <= 2147483647.0)
+            return static_cast<std::int32_t>(r);
+        return r;
     }
     Value builtin_floor(std::string_view, std::span<const Value> args, const InstancePtr &, const InstancePtr &,
                         const StructPtr &) {
@@ -8026,7 +8969,10 @@ struct GameSession::Impl {
             if (const auto iv = value_get_if<std::int32_t>(&args[0]))
                 return *iv;
         }
-        return std::floor(builtin_arg_number(args, 0));
+        const double r = std::floor(builtin_arg_number(args, 0));
+        if (std::isfinite(r) && r >= -2147483648.0 && r <= 2147483647.0)
+            return static_cast<std::int32_t>(r);
+        return r;
     }
     Value builtin_ceil(std::string_view, std::span<const Value> args, const InstancePtr &, const InstancePtr &,
                        const StructPtr &) {
@@ -8034,7 +8980,10 @@ struct GameSession::Impl {
             if (const auto iv = value_get_if<std::int32_t>(&args[0]))
                 return *iv;
         }
-        return std::ceil(builtin_arg_number(args, 0));
+        const double r = std::ceil(builtin_arg_number(args, 0));
+        if (std::isfinite(r) && r >= -2147483648.0 && r <= 2147483647.0)
+            return static_cast<std::int32_t>(r);
+        return r;
     }
     Value builtin_ossafe_fill_rectangle(std::string_view, std::span<const Value> args, const InstancePtr &,
                                         const InstancePtr &, const StructPtr &) {
@@ -8042,6 +8991,233 @@ struct GameSession::Impl {
                          builtin_arg_number(args, 2), builtin_arg_number(args, 3), false);
         return std::monostate{};
     }
+#if REGML_DSI
+    Value builtin_fast_lengthdir_x(std::string_view, std::span<const Value> args, const InstancePtr &,
+                                   const InstancePtr &, const StructPtr &) {
+        float c = 0.0f, s = 0.0f;
+        dsi_gpu_sincos_deg(static_cast<float>(builtin_arg_number(args, 1)), c, s);
+        return static_cast<double>(static_cast<float>(builtin_arg_number(args, 0)) * c);
+    }
+    Value builtin_fast_lengthdir_y(std::string_view, std::span<const Value> args, const InstancePtr &,
+                                   const InstancePtr &, const StructPtr &) {
+        float c = 0.0f, s = 0.0f;
+        dsi_gpu_sincos_deg(static_cast<float>(builtin_arg_number(args, 1)), c, s);
+        return static_cast<double>(-static_cast<float>(builtin_arg_number(args, 0)) * s);
+    }
+    Value builtin_fast_dsin(std::string_view, std::span<const Value> args, const InstancePtr &,
+                            const InstancePtr &, const StructPtr &) {
+        float c = 0.0f, s = 0.0f;
+        dsi_gpu_sincos_deg(static_cast<float>(builtin_arg_number(args, 0)), c, s);
+        return static_cast<double>(s);
+    }
+    Value builtin_fast_dcos(std::string_view, std::span<const Value> args, const InstancePtr &,
+                            const InstancePtr &, const StructPtr &) {
+        float c = 0.0f, s = 0.0f;
+        dsi_gpu_sincos_deg(static_cast<float>(builtin_arg_number(args, 0)), c, s);
+        return static_cast<double>(c);
+    }
+    Value builtin_fast_sin(std::string_view, std::span<const Value> args, const InstancePtr &,
+                           const InstancePtr &, const StructPtr &) {
+        float c = 0.0f, s = 0.0f;
+        constexpr float kRadToDeg = 57.29577951308232f;
+        dsi_gpu_sincos_deg(static_cast<float>(builtin_arg_number(args, 0)) * kRadToDeg, c, s);
+        return static_cast<double>(s);
+    }
+    Value builtin_fast_cos(std::string_view, std::span<const Value> args, const InstancePtr &,
+                           const InstancePtr &, const StructPtr &) {
+        float c = 0.0f, s = 0.0f;
+        constexpr float kRadToDeg = 57.29577951308232f;
+        dsi_gpu_sincos_deg(static_cast<float>(builtin_arg_number(args, 0)) * kRadToDeg, c, s);
+        return static_cast<double>(c);
+    }
+    Value builtin_fast_abs(std::string_view, std::span<const Value> args, const InstancePtr &,
+                           const InstancePtr &, const StructPtr &) {
+        if (!args.empty()) {
+            if (const auto iv = value_get_if<std::int32_t>(&args[0])) {
+                const std::int32_t v = *iv;
+                if (v != INT32_MIN)
+                    return v < 0 ? -v : v;
+            }
+        }
+        return std::fabs(builtin_arg_number(args, 0));
+    }
+    Value builtin_fast_collision_rectangle(std::string_view, std::span<const Value> args,
+                                           const InstancePtr &self, const InstancePtr &other,
+                                           const StructPtr &) {
+        const float x1 = static_cast<float>(builtin_arg_number(args, 0));
+        const float y1 = static_cast<float>(builtin_arg_number(args, 1));
+        const float x2 = static_cast<float>(builtin_arg_number(args, 2));
+        const float y2 = static_cast<float>(builtin_arg_number(args, 3));
+        const int object = static_cast<int>(builtin_arg_number(args, 4));
+        const bool exclude = builtin_arg_number(args, 6) != 0.0;
+        const float min_x = x1 < x2 ? x1 : x2;
+        const float max_x = x1 < x2 ? x2 : x1;
+        const float min_y = y1 < y2 ? y1 : y2;
+        const float max_y = y1 < y2 ? y2 : y1;
+        if (object >= 0 && object < min_instance_id) {
+            ensure_object_instance_index();
+            if (static_cast<std::size_t>(object) < object_instance_indices.size()) {
+                for (const auto index : object_instance_indices[static_cast<std::size_t>(object)]) {
+                    const auto &inst = instances[index];
+                    if (!inst->alive || inst->deactivated || (exclude && inst == self))
+                        continue;
+                    const auto b = bounds(*inst);
+                    if (!b.valid)
+                        continue;
+                    if (max_x >= static_cast<float>(b.left) && min_x < static_cast<float>(b.right) &&
+                        max_y >= static_cast<float>(b.top) && min_y < static_cast<float>(b.bottom))
+                        return std::int32_t{inst->id};
+                }
+            }
+            return std::int32_t{-4};
+        }
+        std::int32_t hit = -4;
+        visit_active_targets(object, self, other, [&](const InstancePtr &i) {
+            if (exclude && i == self)
+                return false;
+            const auto b = bounds(*i);
+            if (!b.valid)
+                return false;
+            if (max_x >= static_cast<float>(b.left) && min_x < static_cast<float>(b.right) &&
+                max_y >= static_cast<float>(b.top) && min_y < static_cast<float>(b.bottom)) {
+                hit = std::int32_t{i->id};
+                return true;
+            }
+            return false;
+        });
+        return hit;
+    }
+    Value builtin_fast_collision_line(std::string_view, std::span<const Value> args, const InstancePtr &self,
+                                      const InstancePtr &other, const StructPtr &) {
+        const float x0 = static_cast<float>(builtin_arg_number(args, 0));
+        const float y0 = static_cast<float>(builtin_arg_number(args, 1));
+        const float x1 = static_cast<float>(builtin_arg_number(args, 2));
+        const float y1 = static_cast<float>(builtin_arg_number(args, 3));
+        const float min_x = x0 < x1 ? x0 : x1;
+        const float max_x = x0 < x1 ? x1 : x0;
+        const float min_y = y0 < y1 ? y0 : y1;
+        const float max_y = y0 < y1 ? y1 : y0;
+        const float dx = x1 - x0;
+        const float dy = y1 - y0;
+        const bool exclude = builtin_arg_number(args, 6) != 0.0;
+        std::int32_t hit = -4;
+        visit_active_targets(static_cast<int>(builtin_arg_number(args, 4)), self, other,
+                             [&](const InstancePtr &i) {
+            if (exclude && i == self)
+                return false;
+            const auto b = bounds(*i);
+            if (!b.valid)
+                return false;
+            const float bl = static_cast<float>(b.left);
+            const float br = static_cast<float>(b.right);
+            const float bt = static_cast<float>(b.top);
+            const float bb = static_cast<float>(b.bottom);
+            if (max_x < bl || min_x > br || max_y < bt || min_y > bb)
+                return false;
+            float lo = 0.0f, hi = 1.0f;
+            if (dx == 0.0f) {
+                if (x0 < bl || x0 >= br)
+                    return false;
+            } else {
+                const float inv_dx = 1.0f / dx;
+                float a = (bl - x0) * inv_dx;
+                float z = (br - x0) * inv_dx;
+                if (a > z) {
+                    const float t = a;
+                    a = z;
+                    z = t;
+                }
+                if (a > lo) lo = a;
+                if (z < hi) hi = z;
+                if (lo > hi)
+                    return false;
+            }
+            if (dy == 0.0f) {
+                if (y0 < bt || y0 >= bb)
+                    return false;
+            } else {
+                const float inv_dy = 1.0f / dy;
+                float a = (bt - y0) * inv_dy;
+                float z = (bb - y0) * inv_dy;
+                if (a > z) {
+                    const float t = a;
+                    a = z;
+                    z = t;
+                }
+                if (a > lo) lo = a;
+                if (z < hi) hi = z;
+                if (lo > hi)
+                    return false;
+            }
+            hit = std::int32_t{i->id};
+            return true;
+        });
+        return hit;
+    }
+    std::uint32_t fast_rng_state_ = 0x9E3779B9U;
+    std::uint32_t next_fast_u32() noexcept {
+        std::uint32_t s = fast_rng_state_;
+        if (s == 0) s = 0x9E3779B9U;
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        fast_rng_state_ = s;
+        return s;
+    }
+    Value builtin_fast_random(std::string_view, std::span<const Value> args, const InstancePtr &,
+                              const InstancePtr &, const StructPtr &) {
+        const float u = static_cast<float>(next_fast_u32() >> 8) * (1.0f / 16777216.0f);
+        return static_cast<double>(u) * builtin_arg_number(args, 0);
+    }
+    Value builtin_fast_choose(std::string_view, std::span<const Value> args, const InstancePtr &,
+                              const InstancePtr &, const StructPtr &) {
+        if (args.empty())
+            return std::monostate{};
+        if (args.size() == 1)
+            return args[0];
+        const std::uint32_t idx = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(next_fast_u32()) * static_cast<std::uint64_t>(args.size())) >> 32);
+        return args[idx];
+    }
+    Value builtin_fast_draw_sprite_part(std::string_view, std::span<const Value> args,
+                                        const InstancePtr &self, const InstancePtr &, const StructPtr &) {
+        const double subimg = builtin_arg_number(args, 1);
+        assets.draw_sprite_part(fast_builtin_canvas(), static_cast<int>(builtin_arg_number(args, 0)),
+                                subimg < 0 ? value_number(self->v_image_index) : subimg,
+                                builtin_arg_number(args, 2), builtin_arg_number(args, 3),
+                                builtin_arg_number(args, 4), builtin_arg_number(args, 5),
+                                builtin_arg_number(args, 6), builtin_arg_number(args, 7),
+                                1, 1, 0xffffff, draw_alpha);
+        return std::monostate{};
+    }
+    Value builtin_fast_draw_sprite_part_ext(std::string_view, std::span<const Value> args,
+                                            const InstancePtr &self, const InstancePtr &, const StructPtr &) {
+        const double subimg = builtin_arg_number(args, 1);
+        assets.draw_sprite_part(fast_builtin_canvas(), static_cast<int>(builtin_arg_number(args, 0)),
+                                subimg < 0 ? value_number(self->v_image_index) : subimg,
+                                builtin_arg_number(args, 2), builtin_arg_number(args, 3),
+                                builtin_arg_number(args, 4), builtin_arg_number(args, 5),
+                                builtin_arg_number(args, 6), builtin_arg_number(args, 7),
+                                builtin_arg_number(args, 8), builtin_arg_number(args, 9),
+                                static_cast<unsigned>(builtin_arg_number(args, 10)),
+                                builtin_arg_number(args, 11));
+        return std::monostate{};
+    }
+    Value builtin_fast_instance_exists(std::string_view, std::span<const Value> args,
+                                       const InstancePtr &self, const InstancePtr &other, const StructPtr &) {
+        if (args.empty())
+            throw Error(ErrorKind::vm, "instance_exists requires an instance or object id");
+        if (const auto structure = value_get_if<StructPtr>(&args[0])) {
+            if (!*structure)
+                return false;
+            const auto found = gmrt_instance_values.find(structure->get());
+            return found != gmrt_instance_values.end() && found->second && found->second->alive;
+        }
+        if (value_holds<CallablePtr>(args[0]) || value_holds<ArrayPtr>(args[0]))
+            return false;
+        return first_target(static_cast<int>(builtin_arg_number(args, 0)), self, other) != nullptr;
+    }
+#endif
 #include "game_builtins.hpp"
     Value call(std::string_view name,
                std::span<const Value> args,
@@ -8065,7 +9241,8 @@ struct GameSession::Impl {
         const auto draw_builtin_start =
             profile_draw_builtin ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const std::string_view draw_object_name =
-            self && self->object >= 0 && static_cast<std::size_t>(self->object) < objects.size()
+            (profile_draw_builtin && self && self->object >= 0 &&
+             static_cast<std::size_t>(self->object) < objects.size())
                 ? std::string_view(objects[static_cast<std::size_t>(self->object)].name)
                 : std::string_view{};
         struct DrawBuiltinProfileGuard {
@@ -8205,7 +9382,7 @@ struct GameSession::Impl {
                 configure_shader(builtin_current_canvas());
             return (this->*entry.fn)(name, args, self, other, struct_self);
         }
-        if (const auto it = heterogeneous_find(script_names, name); it != script_names.end())
+        if (const auto it = script_names.find(name); it != script_names.end())
             return execute(it->second, self, args, other, struct_self);
         if (gmrt_project && name.starts_with("audio_")) {
             if (name == "audio_play_sound" || name == "audio_create_stream")
@@ -8264,13 +9441,7 @@ struct GameSession::Impl {
             using duration = std::chrono::duration<rep, period>;
             using time_point = std::chrono::time_point<ProfileClock>;
             static time_point now() noexcept {
-                static std::uint16_t last = 0;
-                static std::uint64_t high = 0;
-                const std::uint16_t cur = TIMER0_DATA;
-                if (cur < last)
-                    high += 65536ULL;
-                last = cur;
-                return time_point(duration(static_cast<rep>(high + cur)));
+                return time_point(duration(static_cast<rep>(dsi_timer_ticks())));
             }
         };
 #else
@@ -8411,9 +9582,10 @@ struct GameSession::Impl {
                         else if (direction == 270)
                             v += gravity;
                         else {
-                            const double angle = direction * 3.141592653589793 / 180;
-                            h += gravity * std::cos(angle);
-                            v -= gravity * std::sin(angle);
+                            double c = 1.0, s = 0.0;
+                            fast_sincos_deg(direction, c, s);
+                            h += gravity * c;
+                            v -= gravity * s;
                         }
                         vel_changed = true;
                     }
@@ -8463,8 +9635,7 @@ struct GameSession::Impl {
                                         i->vars["path_ystart"] =
                                             value_number(i->var_at("path_ystart")) + continuation_y;
                                     }
-                                    distance = std::fmod(std::fmod(distance, path.length) + path.length,
-                                                         path.length);
+                                    distance = fast_wrap(distance, path.length);
                                 } else if (action == 3) {
                                     distance = std::clamp(distance, 0.0, path.length);
                                     i->vars["path_speed"] = -value_number(i->var_at("path_speed"));
@@ -8513,11 +9684,18 @@ struct GameSession::Impl {
             for (const auto &i : snapshot)
                 if (i->alive) {
                     const auto &cv = i->ensure_cached_vars();
-                    const auto b = bounds(*i, value_number(*cv.x), value_number(*cv.y), true);
+                    const double ix = value_number(*cv.x), iy = value_number(*cv.y);
                     const bool outside =
-                        b.valid
-                            ? (b.right <= 0 || b.left >= room_width || b.bottom <= 0 || b.top >= room_height)
-                            : (b.left < 0 || b.left > room_width || b.top < 0 || b.top > room_height);
+                        number(*cv.sprite_index) < 0
+                            ? (ix < 0 || ix > room_width || iy < 0 || iy > room_height)
+                            : [&]() {
+                                  const auto b = bounds(*i, ix, iy, true);
+                                  return b.valid
+                                             ? (b.right <= 0 || b.left >= room_width || b.bottom <= 0 ||
+                                                b.top >= room_height)
+                                             : (b.left < 0 || b.left > room_width || b.top < 0 ||
+                                                b.top > room_height);
+                              }();
                     const bool entered = outside && !i->outside_room;
                     i->outside_room = outside;
                     if (entered)
@@ -8531,7 +9709,18 @@ struct GameSession::Impl {
             // GameMaker checks collisions after Step and movement. In particular,
             // one-step attack hitboxes created during Step can be destroyed by
             // their alarm on the following frame.
-            collision_instances.assign(instances.begin(), instances.end());
+            bool any_collision_listeners = false;
+            for (const auto &i : instances) {
+                if (i->alive && i->object >= 0 && static_cast<std::size_t>(i->object) < objects.size() &&
+                    objects[static_cast<std::size_t>(i->object)].has_collision_events) {
+                    any_collision_listeners = true;
+                    break;
+                }
+            }
+            if (!any_collision_listeners)
+                collision_instances.clear();
+            else
+                collision_instances.assign(instances.begin(), instances.end());
             if (tick_collision_routes.size() != objects.size()) {
                 tick_collision_routes.resize(objects.size());
                 tick_collision_route_stamps.assign(objects.size(), 0);
@@ -8617,82 +9806,6 @@ struct GameSession::Impl {
                         update_spatial_instance(*j);
                     if (geometry_changed)
                         collision_grid_dirty = true;
-                    return {true, geometry_changed};
-                };
-
-                const auto source_bounds = bounds(*i);
-                if (!collect_collision_candidates(source_bounds)) {
-                    for (std::size_t target_index = 0; target_index < collision_instances.size();
-                         ++target_index)
-                        process_pair(target_index, false);
-                    continue;
-                }
-
-                for (const auto target_index : collision_query_indices) {
-                    const auto [collided, geometry_changed] = process_pair(target_index, true);
-                    if (!collided)
-                        continue;
-                    if (geometry_changed) {
-                        // An event changed collision geometry. Recheck the untouched suffix
-                        // in original instance order, since the spatial snapshot is stale.
-                        for (std::size_t remaining = target_index + 1; remaining < collision_instances.size();
-                             ++remaining)
-                            process_pair(remaining, false);
-                        break;
-                    }
-                }
-            }
-            allocation_stage = "end-step events";
-            for (const auto &i : snapshot) {
-                if (!i->alive || i->deactivated)
-                    continue;
-                event(i, 3, 2);
-            }
-            allocation_stage = "particle updates";
-            if (!particle_emitters.empty()) {
-                active_particle_streams.clear();
-                active_particle_streams.reserve(particle_emitters.size());
-                for (const auto &[id, emitter] : particle_emitters)
-                    if (emitter.stream_type >= 0 && emitter.stream_count != 0)
-                        active_particle_streams.push_back({emitter.system, id, emitter.stream_type});
-                for (const auto &stream : active_particle_streams) {
-                    const auto emitter = particle_emitters.find(stream[1]);
-                    if (emitter != particle_emitters.end())
-                        emit_particles(stream[0], stream[1], stream[2], emitter->second.stream_count);
-                }
-            }
-            if (!particle_systems.empty()) {
-                automatic_particle_systems.clear();
-                automatic_particle_systems.reserve(particle_systems.size());
-                for (const auto &[id, system] : particle_systems)
-                    if (system.automatic_update)
-                        automatic_particle_systems.push_back(id);
-                for (const int id : automatic_particle_systems) {
-                    const std::array<Value, 1> update_args{std::int32_t{id}};
-                    call("part_system_update", update_args, {}, {});
-                }
-            }
-            allocation_stage = "delayed callbacks";
-            if (!delayed_calls.empty()) {
-                const std::size_t completed_frame = frame + 1;
-                due_callbacks.clear();
-                for (const auto &timer : delayed_calls)
-                    if (timer.due_frame <= completed_frame)
-                        due_callbacks.push_back(timer.id);
-                for (const int timer_id : due_callbacks) {
-                    const auto found =
-                        std::find_if(delayed_calls.begin(), delayed_calls.end(),
-                                     [timer_id](const DelayedCall &timer) { return timer.id == timer_id; });
-                    if (found == delayed_calls.end())
-                        continue;
-                    const auto timer = *found;
-                    if (found->loop)
-                        found->due_frame += found->period_frames;
-                    else
-                        delayed_calls.erase(found);
-                    if (const auto function = value_get_if<FunctionReference>(&timer.callback))
-                        invoke_function(function->symbol_id, std::span<const Value>{}, timer.self, timer.other,
-                                        timer.struct_self);
                     else if (const auto callable = value_get_if<CallablePtr>(&timer.callback);
                              callable && *callable && (*callable)->invoke)
                         (*callable)->invoke(std::span<const Value>{},
@@ -8920,9 +10033,15 @@ struct GameSession::Impl {
                                             static_cast<double>(x0), static_cast<double>(y0), t.sx, t.sy,
                                             t.color & 0xffffffU, static_cast<double>(t.color >> 24) / 255.0);
                 } else {
+#if REGML_DSI
+                    assets.draw_tile_dsi_cached(bg_canvas, t.dsi_cache, t.id, source_x, source_y,
+                                                t.width, t.height, x0, y0, t.sx, t.sy,
+                                                t.color, t.transform);
+#else
                     assets.draw_tile(bg_canvas, t.id, source_x, source_y, t.width, t.height,
                                      static_cast<double>(x0), static_cast<double>(y0), t.sx, t.sy,
                                      t.color, t.transform);
+#endif
                 }
             };
             std::size_t layer_visual_count = 0;
@@ -9437,6 +10556,7 @@ struct GameSession::Impl {
             if (instances.size() != instance_count_before_cleanup) {
                 object_instance_index_dirty = true;
                 spatial_grid_built = false;
+                ++store_death_epoch;
             }
             ++frame;
             oom_skip_streak = 0;

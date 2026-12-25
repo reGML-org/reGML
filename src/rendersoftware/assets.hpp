@@ -106,6 +106,39 @@ class GameAssets {
                    double sy,
                    unsigned color,
                    std::uint32_t tile_data = 0);
+#if REGML_DSI
+    struct DsiTileCache {
+        std::uint32_t evict_gen = 0;
+        std::uint32_t cache_gen = 0;
+        int gl_id = 0;
+        std::int16_t s0 = 0, t0 = 0, s1 = 0, t1 = 0;
+        std::int32_t dx_off_q8 = 0, dy_off_q8 = 0;
+        std::int32_t dw_q8 = 0, dh_q8 = 0;
+        unsigned tint = 0;
+        std::uint8_t a8 = 0;
+        std::uint8_t valid = 0;
+    };
+    void draw_tile_dsi_cached(Canvas &canvas,
+                              DsiTileCache &tc,
+                              int id,
+                              int source_x,
+                              int source_y,
+                              int width,
+                              int height,
+                              float x,
+                              float y,
+                              double sx,
+                              double sy,
+                              unsigned color,
+                              std::uint32_t tile_data);
+    void dsi_tile_view_params(Canvas &canvas,
+                              std::int32_t &out_view_x_q8,
+                              std::int32_t &out_view_y_q8,
+                              std::int32_t &out_port_x_q8,
+                              std::int32_t &out_port_y_q8,
+                              std::int32_t &out_vsx_q8,
+                              std::int32_t &out_vsy_q8) const noexcept;
+#endif
     void draw_sprite(Canvas &canvas,
                      int id,
                      double frame,
@@ -254,6 +287,10 @@ class GameAssets {
     static constexpr std::size_t max_dynamic_sprite_bytes_ = 16ULL * 1024 * 1024;
     const Package &package_;
     std::uint32_t cache_generation_ = 0;
+#if REGML_DSI
+    std::uint32_t view_gen_ = 1;
+    double view_line_scale_ = 1.0;
+#endif
     double view_x_ = 0, view_y_ = 0, view_sx_ = 1, view_sy_ = 1, port_x_ = 0, port_y_ = 0;
     std::vector<Sprite> sprites_;
     std::vector<std::uint32_t> sprite_frame_regions_;

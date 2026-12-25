@@ -409,8 +409,20 @@ if(REGML_DSI)
         src/platform/dsi/udiv_itcm.cpp
     )
     set_source_files_properties(${REGML_DSI_ITCM_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-lto")
-    target_compile_options(regml_engine PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-flto=auto>)
-    target_compile_options(regml PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-flto=auto>)
+    target_compile_options(regml_engine PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:Release>:-flto=auto>
+        $<$<CONFIG:Release>:-fno-threadsafe-statics>
+        $<$<CONFIG:Release>:-fomit-frame-pointer>
+        $<$<CONFIG:Release>:-fno-rtti>
+    )
+    target_compile_options(regml PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:Release>:-flto=auto>
+        $<$<CONFIG:Release>:-fno-threadsafe-statics>
+        $<$<CONFIG:Release>:-fomit-frame-pointer>
+        $<$<CONFIG:Release>:-fno-rtti>
+    )
     target_link_options(regml PRIVATE
         $<$<CONFIG:Release>:-flto=auto>
         -Wl,-u,__aeabi_cdcmple

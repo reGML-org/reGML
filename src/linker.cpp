@@ -482,9 +482,32 @@ Instruction LinkedPackage::decode_streamed_instruction(const Package &package,
 Program &LinkedPackage::program(const Package &package, std::size_t index) {
     const auto program_index = shared_code ? code_to_program.at(index) : index;
     if (lazy_programs) {
-        recent_programs[recent_program_cursor] = program_index;
-        recent_program_cursor = (recent_program_cursor + 1) % recent_programs.size();
-        recent_program_count = std::min(recent_program_count + 1, recent_programs.size());
+        const auto cap = recent_programs.size();
+        const auto newest = (recent_program_count > 0)
+                                ? recent_programs[(recent_program_cursor + cap - 1) % cap]
+                                : std::numeric_limits<std::size_t>::max();
+        if (newest != program_index) {
+            bool found_existing = false;
+            for (std::size_t age = 1; age < recent_program_count; ++age) {
+                const auto slot = (recent_program_cursor + cap - 1 - age) % cap;
+                if (recent_programs[slot] == program_index) {
+                    // Shift newer entries down by 1 and promote program_index to newest.
+                    for (std::size_t s = age; s > 0; --s) {
+                        const auto dst = (recent_program_cursor + cap - 1 - s) % cap;
+                        const auto src = (recent_program_cursor + cap - s) % cap;
+                        recent_programs[dst] = recent_programs[src];
+                    }
+                    recent_programs[(recent_program_cursor + cap - 1) % cap] = program_index;
+                    found_existing = true;
+                    break;
+                }
+            }
+            if (!found_existing) {
+                recent_programs[recent_program_cursor] = program_index;
+                recent_program_cursor = (recent_program_cursor + 1) % cap;
+                recent_program_count = std::min(recent_program_count + 1, cap);
+            }
+        }
     }
     auto &target = programs.at(program_index);
     if (!lazy_programs || !target.instructions.empty() || target.byte_length == 0)
@@ -557,7 +580,7 @@ void LinkedPackage::release_programs(std::span<const std::size_t> active_program
         return;
 #if REGML_WII || REGML_DSI || REGML_LOW_MEMORY
 #if REGML_DSI
-    constexpr std::size_t retained_program_limit = 1024 * 1024;
+    constexpr std::size_t retained_program_limit = 4 * 1024 * 1024;
 #else
     constexpr std::size_t retained_program_limit = 1024 * 1024;
 #endif

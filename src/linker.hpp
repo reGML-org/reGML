@@ -38,7 +38,7 @@ struct LinkedPackage {
     std::vector<ProgramReferenceRange> program_reference_ranges;
     bool lazy_programs = false;
     std::size_t decoded_program_bytes = 0;
-    std::array<std::size_t, 64> recent_programs{};
+    std::array<std::size_t, 128> recent_programs{};
     std::size_t recent_program_count = 0, recent_program_cursor = 0;
     Program &program(const Package &package, std::size_t index);
     [[nodiscard]] const Program &program_skeleton(std::size_t index) const {

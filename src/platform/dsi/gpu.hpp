@@ -98,6 +98,10 @@ void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
                                    int height,
                                    std::uint64_t key);
 void dsi_gpu_invalidate_cached_image(std::uint64_t key);
+extern std::uint32_t g_dsi_evict_gen;
+std::uint32_t dsi_gpu_evict_generation() noexcept;
+void dsi_gpu_sincos_deg(float angle_deg, float &out_cos, float &out_sin) noexcept;
+void dsi_gpu_cache_stats(std::size_t &count, std::size_t &bytes, std::size_t &evicts) noexcept;
 
 std::uint32_t dsi_gpu_pixel(int x, int y);
 std::uint32_t dsi_gpu_surface_pixel(std::uint32_t surface_id, int x, int y);

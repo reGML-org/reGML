@@ -12,6 +12,7 @@
 #include <nds.h>
 
 namespace regml {
+std::uint64_t dsi_timer_ticks() noexcept; // src/platform/dsi/clock.cpp (32-bit cascaded TIMER2+3)
 namespace {
 
 constexpr std::size_t kKeyLeft = 37;
@@ -111,9 +112,7 @@ DsiVideoWindow::DsiVideoWindow(bool hidden, bool escape_quits, bool speed_contro
     // Baseline currently held keys so held launch buttons do not fire pressed edges on frame 0.
     scanKeys();
     sync_dsi_input(keysHeld(), held_, pressed_, previous_, gamepad_state_, gamepad_previous_, false);
-    TIMER0_DATA = 0;
-    TIMER0_CR = TIMER_ENABLE | TIMER_DIV_1024;
-    frame_start_ticks_ = TIMER0_DATA;
+    frame_start_ticks_ = dsi_timer_ticks();
 }
 
 bool DsiVideoWindow::poll(double *speed_multiplier) {
@@ -174,10 +173,10 @@ void DsiVideoWindow::present(const Canvas &canvas) {
         const int target_vblanks = std::clamp(static_cast<int>(60.0 / hz + 0.5), 1, 4);
         if (target_vblanks > 1) {
             const double target_ms = std::max(0.0, (1000.0 / hz) - 2.0);
-            const std::uint16_t target_ticks = static_cast<std::uint16_t>(target_ms * 32.7285);
-            const std::uint16_t start_timer = static_cast<std::uint16_t>(frame_start_ticks_);
+            const std::uint64_t target_ticks = static_cast<std::uint64_t>(target_ms * 32.7285);
+            const std::uint64_t start_timer = frame_start_ticks_;
             for (int vblanks = 1; vblanks < target_vblanks; ++vblanks) {
-                const std::uint16_t elapsed = static_cast<std::uint16_t>(TIMER0_DATA - start_timer);
+                const std::uint64_t elapsed = dsi_timer_ticks() - start_timer;
                 if (elapsed >= target_ticks) {
                     break;
                 }
@@ -185,7 +184,7 @@ void DsiVideoWindow::present(const Canvas &canvas) {
             }
         }
     }
-    frame_start_ticks_ = TIMER0_DATA;
+    frame_start_ticks_ = dsi_timer_ticks();
     dsi_gpu_presented();
 }
 

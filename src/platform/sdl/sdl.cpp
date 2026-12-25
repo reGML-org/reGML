@@ -16,6 +16,9 @@
 #include "platform/dsi/gpu.hpp"
 #include "platform/dsi/renderer.hpp"
 #include <nds.h>
+namespace regml {
+std::uint64_t dsi_timer_ticks() noexcept;
+}
 #endif
 #if REGML_GLMODERN
 #include "glmodern/gl_gpu.hpp"
@@ -1331,9 +1334,12 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
         auto speed_multiplier = options.speed_multiplier;
 #if REGML_DSI
         std::string dsi_last_room;
-        timerStart(0, ClockDivider_1024, 0, nullptr);
-        std::uint32_t dsi_tick_accum = 0;
-        std::uint32_t dsi_pres_accum = 0;
+        std::uint64_t dsi_tick_accum = 0;
+        std::uint64_t dsi_audio_accum = 0;
+        std::uint64_t dsi_pres_accum = 0;
+        std::uint64_t dsi_max_tk = 0;
+        std::size_t dsi_over_budget = 0;
+        std::size_t dsi_prev_evicts = 0;
         std::size_t dsi_window_frames = 0;
 #endif
         while (options.frame_limit == 0 || session.frames() < options.frame_limit) {
@@ -1358,13 +1364,21 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             auto present_end = Clock::time_point{};
             try {
 #if REGML_DSI
-                const std::uint16_t dsi_t0 = TIMER0_DATA;
+                const std::size_t pre_fnum = session.frames();
+                const bool dsi_prof_this =
+                    pre_fnum == 59 || pre_fnum == 119 || pre_fnum == 179 || ((pre_fnum + 1) % 300) == 0;
+                if (dsi_prof_this)
+                    session.profile_tick(true);
+                const std::uint64_t dsi_t0 = regml::dsi_timer_ticks();
 #endif
                 window.tick_game(session, replay.empty() ? nullptr : &replay_keys,
                                  replay.empty() ? nullptr : &replay_pressed);
+#if REGML_DSI
+                const std::uint64_t dsi_a0 = regml::dsi_timer_ticks();
+#endif
                 audio.pump();
 #if REGML_DSI
-                const std::uint16_t dsi_t1 = TIMER0_DATA;
+                const std::uint64_t dsi_t1 = regml::dsi_timer_ticks();
 #endif
                 tick_end = profile.enabled() ? Clock::now() : Clock::time_point{};
                 if (options.debug_overlay)
@@ -1385,29 +1399,54 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
 #endif
                 regml::gpu::set_frame_number(session.frames());
 #if REGML_DSI
-                const std::uint16_t dsi_p0 = TIMER0_DATA;
+                const std::uint64_t dsi_p0 = regml::dsi_timer_ticks();
 #endif
                 window.present(session.canvas());
 #if REGML_DSI
-                const std::uint16_t dsi_p1 = TIMER0_DATA;
-                dsi_tick_accum += static_cast<std::uint16_t>(dsi_t1 - dsi_t0);
-                dsi_pres_accum += static_cast<std::uint16_t>(dsi_p1 - dsi_p0);
+                const std::uint64_t dsi_p1 = regml::dsi_timer_ticks();
+                const std::uint64_t dsi_tk_this = dsi_a0 - dsi_t0;
+                const std::uint64_t dsi_au_this = dsi_t1 - dsi_a0;
+                if (dsi_tk_this > dsi_max_tk)
+                    dsi_max_tk = dsi_tk_this;
+                if (dsi_tk_this + dsi_au_this > 1094u) // > ~33.4 ms (misses 30 fps VBlank)
+                    ++dsi_over_budget;
+                dsi_tick_accum += dsi_tk_this;
+                dsi_audio_accum += dsi_au_this;
+                dsi_pres_accum += (dsi_p1 - dsi_p0);
                 ++dsi_window_frames;
                 const std::size_t fnum = session.frames();
-                if (fnum == 60 || fnum == 120 || fnum == 180 || (fnum % 300) == 0) {
+                if (dsi_prof_this) {
+                    const auto tp = session.take_tick_profile();
+                    session.profile_tick(false);
                     constexpr double kTimerHz = static_cast<double>(BUS_CLOCK) / 1024.0;
-                    const double total_s = static_cast<double>(dsi_tick_accum + dsi_pres_accum) / kTimerHz;
+                    const double total_s = static_cast<double>(dsi_tick_accum + dsi_audio_accum + dsi_pres_accum) / kTimerHz;
                     const double fps = total_s > 0.0 ? (static_cast<double>(dsi_window_frames) / total_s) : 0.0;
                     const double inv_frames_ms = dsi_window_frames > 0
                         ? (1000.0 / (kTimerHz * static_cast<double>(dsi_window_frames)))
                         : 0.0;
                     const double avg_tick_ms = static_cast<double>(dsi_tick_accum) * inv_frames_ms;
+                    const double avg_audio_ms = static_cast<double>(dsi_audio_accum) * inv_frames_ms;
                     const double avg_pres_ms = static_cast<double>(dsi_pres_accum) * inv_frames_ms;
-                    std::printf("F%zu: %.1ffps t=%.1f p=%.1f d=%zu\n",
-                                fnum, fps, avg_tick_ms, avg_pres_ms, regml::dsi_gpu_frame_draw_calls());
+                    const double max_tk_ms = static_cast<double>(dsi_max_tk) * (1000.0 / kTimerHz);
+                    std::size_t vr_cnt = 0, vr_bytes = 0, vr_evicts = 0;
+                    regml::dsi_gpu_cache_stats(vr_cnt, vr_bytes, vr_evicts);
+                    const std::size_t d_evicts = vr_evicts - dsi_prev_evicts;
+                    dsi_prev_evicts = vr_evicts;
+                    const std::size_t draw_calls = regml::dsi_gpu_frame_draw_calls();
+                    std::printf("F%zu: %.1ffps tk=%.1f mx=%.1f ov=%zu p=%.1f\n",
+                                fnum, fps, avg_tick_ms, max_tk_ms, dsi_over_budget, avg_pres_ms);
+                    std::printf(" au=%.1f lg=%.1f dr=%.1f ev=%.1f vr=%zuK/%zu e=%zu\n",
+                                avg_audio_ms, tp.logic_ms, tp.draw_ms, tp.draw_event_ms,
+                                vr_bytes / 1024u, vr_cnt, d_evicts);
+                    std::printf(" d=%zu tx=%.1f sp=%.1f tv=%.1f h=%d:%.1f(%zu)\n",
+                                draw_calls, tp.draw_text_builtin_ms, tp.draw_image_builtin_ms, tp.draw_tile_ms,
+                                tp.hottest_draw_code, tp.hottest_draw_ms, tp.hottest_draw_insns);
                     std::fflush(stdout);
                     dsi_tick_accum = 0;
+                    dsi_audio_accum = 0;
                     dsi_pres_accum = 0;
+                    dsi_max_tk = 0;
+                    dsi_over_budget = 0;
                     dsi_window_frames = 0;
                 }
 #endif
@@ -1428,9 +1467,9 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                 throw;
             }
             trace_stage("delay", &session);
+#if !REGML_WII && !REGML_DSI
             const auto frame_time = std::chrono::duration<double>(1.0 / (session.speed() * speed_multiplier));
             next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(frame_time);
-#if !REGML_WII && !REGML_DSI
             if (!options.hidden) {
                 // skip missed frames instead of racing through the backlog
                 next = std::max(next, std::chrono::steady_clock::now());

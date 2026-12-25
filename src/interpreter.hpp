@@ -1,6 +1,7 @@
 #pragma once
 #include "bit_cast.hpp"
 #include "decoder.hpp"
+#include "flat_map.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -159,19 +160,19 @@ class Value {
     inline Value(StructPtr v) noexcept;
 
     Value(const Value &other) noexcept : bits_(other.bits_) {
-        if (needs_rc())
+        if (needs_rc()) [[unlikely]]
             retain();
     }
     Value(Value &&other) noexcept : bits_(std::exchange(other.bits_, kImmMonostate)) {}
     ~Value() {
-        if (needs_rc())
+        if (needs_rc()) [[unlikely]]
             release();
     }
     Value &operator=(const Value &other) noexcept {
         if (this != &other) {
-            if (other.needs_rc())
+            if (other.needs_rc()) [[unlikely]]
                 other.retain();
-            if (needs_rc())
+            if (needs_rc()) [[unlikely]]
                 release();
             bits_ = other.bits_;
         }
@@ -179,33 +180,36 @@ class Value {
     }
     Value &operator=(Value &&other) noexcept {
         if (this != &other) {
-            if (needs_rc())
+            if (needs_rc()) [[unlikely]]
                 release();
             bits_ = std::exchange(other.bits_, kImmMonostate);
         }
         return *this;
     }
 
-    [[nodiscard]] bool is_boxed() const noexcept { return (bits_ & kNanBoxPrefix) == kNanBoxPrefix; }
+    [[nodiscard]] std::uint32_t hi_word() const noexcept { return static_cast<std::uint32_t>(bits_ >> 32); }
+    [[nodiscard]] std::uint32_t lo_word() const noexcept { return static_cast<std::uint32_t>(bits_); }
+    [[nodiscard]] bool is_boxed() const noexcept { return hi_word() >= 0xFFF8'0000U; }
     [[nodiscard]] std::uint64_t tag() const noexcept { return bits_ & kTagMask; }
-    [[nodiscard]] bool is_double() const noexcept { return !is_boxed(); }
-    [[nodiscard]] bool is_int32() const noexcept {
-        return is_boxed() && tag() == kTagImm && (bits_ & kImmSubtagMask) == kImmInt32Subtag;
+    [[nodiscard]] bool is_double() const noexcept { return hi_word() < 0xFFF8'0000U; }
+    [[nodiscard]] bool is_int32() const noexcept { return hi_word() == 0xFFF8'0001U; }
+    [[nodiscard]] bool is_bool() const noexcept {
+        return hi_word() == 0xFFF8'0000U && (lo_word() == 1U || lo_word() == 2U);
     }
-    [[nodiscard]] bool is_bool() const noexcept { return bits_ == kImmFalse || bits_ == kImmTrue; }
-    [[nodiscard]] bool is_monostate() const noexcept { return bits_ == kImmMonostate; }
-    [[nodiscard]] bool is_func_ref() const noexcept {
-        return is_boxed() && tag() == kTagImm && (bits_ & kImmSubtagMask) == kImmFuncRefSubtag;
+    [[nodiscard]] bool is_monostate() const noexcept {
+        return hi_word() == 0xFFF8'0000U && lo_word() == 0U;
     }
-    [[nodiscard]] bool is_heap_string() const noexcept { return is_boxed() && tag() == kTagString; }
+    [[nodiscard]] bool is_func_ref() const noexcept { return hi_word() == 0xFFF8'0002U; }
+    [[nodiscard]] bool is_heap_string() const noexcept { return (hi_word() & 0xFFFF'0000U) == 0xFFF9'0000U; }
     [[nodiscard]] bool is_pkg_string() const noexcept {
-        return (is_boxed() && tag() == kTagPkgString) || bits_ == kImmPkgEmpty ||
-               (is_boxed() && tag() == kTagImm && (bits_ & kImmSubtagMask) == kImmPkgCharSubtag);
+        const std::uint32_t hi = hi_word();
+        return (hi & 0xFFFF'0000U) == 0xFFFA'0000U || hi == 0xFFF8'0004U ||
+               (hi == 0xFFF8'0003U && lo_word() == 0U);
     }
     [[nodiscard]] bool is_string() const noexcept { return is_heap_string() || is_pkg_string(); }
-    [[nodiscard]] bool is_array() const noexcept { return is_boxed() && tag() == kTagArray; }
-    [[nodiscard]] bool is_callable() const noexcept { return is_boxed() && tag() == kTagCallable; }
-    [[nodiscard]] bool is_struct() const noexcept { return is_boxed() && tag() == kTagStruct; }
+    [[nodiscard]] bool is_array() const noexcept { return (hi_word() & 0xFFFF'0000U) == 0xFFFB'0000U; }
+    [[nodiscard]] bool is_callable() const noexcept { return (hi_word() & 0xFFFF'0000U) == 0xFFFC'0000U; }
+    [[nodiscard]] bool is_struct() const noexcept { return (hi_word() & 0xFFFF'0000U) == 0xFFFD'0000U; }
 
     [[nodiscard]] std::int32_t as_int32() const noexcept { return static_cast<std::int32_t>(bits_ & 0xFFFF'FFFFULL); }
     [[nodiscard]] double as_double() const noexcept { return bit_cast<double>(bits_); }
@@ -302,9 +306,15 @@ class Value {
   private:
     std::uint64_t bits_ = 0;
 
-    [[nodiscard]] bool needs_rc() const noexcept { return is_boxed() && tag() != kTagImm; }
-    inline void retain() const noexcept;
-    inline void release() noexcept;
+    [[nodiscard]] bool needs_rc() const noexcept { return hi_word() >= 0xFFF9'0000U; }
+#if defined(__GNUC__) || defined(__clang__)
+    [[gnu::noinline]]
+#endif
+    void retain() const noexcept;
+#if defined(__GNUC__) || defined(__clang__)
+    [[gnu::noinline]]
+#endif
+    void release() noexcept;
 };
 static_assert(sizeof(Value) == 8);
 struct CallableValue {
@@ -424,7 +434,7 @@ struct ArrayValue {
 #endif
         std::vector<Value> dense_;
         std::vector<std::uint8_t> present_;
-        std::unordered_map<std::int32_t, Value> sparse_;
+        FlatMap<std::int32_t, Value> sparse_;
         std::size_t dense_count_ = 0;
 
         bool dense_candidate(std::int32_t index) const noexcept {
@@ -432,7 +442,7 @@ struct ArrayValue {
                    static_cast<std::size_t>(index) <= dense_.size() + 1024;
         }
     } elements;
-    std::unordered_map<std::int32_t, std::int32_t> row_lengths;
+    FlatMap<std::int32_t, std::int32_t> row_lengths;
 
   private:
     friend class ArrayPtr;
@@ -459,8 +469,8 @@ struct VariableStoreHash {
         return std::hash<std::string_view>{}(value);
     }
 };
-class VariableStore : public std::unordered_map<std::string_view, Value, VariableStoreHash, std::equal_to<>> {
-    using Base = std::unordered_map<std::string_view, Value, VariableStoreHash, std::equal_to<>>;
+class VariableStore : public FlatMap<std::string_view, Value, VariableStoreHash, std::equal_to<>> {
+    using Base = FlatMap<std::string_view, Value, VariableStoreHash, std::equal_to<>>;
     // callers can copy stores out of a session, so keep the shared key strings
     // around until the program exits
     static const std::string &intern(std::string_view key) {
@@ -498,6 +508,8 @@ class VariableStore : public std::unordered_map<std::string_view, Value, Variabl
     }
     Value &operator[](const char *key) { return (*this)[std::string_view(key)]; }
     std::pair<iterator, bool> emplace(std::string_view key, Value value) {
+        if (const auto found = this->find(key); found != this->end())
+            return {found, false};
         return this->try_emplace(intern(key), std::move(value));
     }
 };
@@ -526,57 +538,6 @@ inline Value::Value(CallablePtr v) noexcept
 inline Value::Value(StructPtr v) noexcept
     : bits_(kNanBoxPrefix | kTagStruct |
             (reinterpret_cast<std::uintptr_t>(std::exchange(v.value_, nullptr)) & kPayloadMask)) {}
-inline void Value::retain() const noexcept {
-    const auto addr = static_cast<std::uintptr_t>(bits_ & kPayloadMask);
-    if (!addr)
-        return;
-    switch (tag()) {
-    case kTagString: ++reinterpret_cast<HeapString *>(addr)->references; break;
-    case kTagPkgString: ++reinterpret_cast<PkgStringBox *>(addr)->references; break;
-    case kTagArray: ++reinterpret_cast<ArrayValue *>(addr)->references_; break;
-    case kTagCallable: ++reinterpret_cast<CallableValue *>(addr)->references; break;
-    case kTagStruct: ++reinterpret_cast<StructValue *>(addr)->references; break;
-    default: break;
-    }
-}
-inline void Value::release() noexcept {
-    const auto addr = static_cast<std::uintptr_t>(bits_ & kPayloadMask);
-    if (!addr)
-        return;
-    switch (tag()) {
-    case kTagString: {
-        auto *p = reinterpret_cast<HeapString *>(addr);
-        if (--p->references == 0)
-            delete p;
-        break;
-    }
-    case kTagPkgString: {
-        auto *p = reinterpret_cast<PkgStringBox *>(addr);
-        if (--p->references == 0)
-            delete p;
-        break;
-    }
-    case kTagArray: {
-        auto *p = reinterpret_cast<ArrayValue *>(addr);
-        if (--p->references_ == 0)
-            delete p;
-        break;
-    }
-    case kTagCallable: {
-        auto *p = reinterpret_cast<CallableValue *>(addr);
-        if (--p->references == 0)
-            delete p;
-        break;
-    }
-    case kTagStruct: {
-        auto *p = reinterpret_cast<StructValue *>(addr);
-        if (--p->references == 0)
-            delete p;
-        break;
-    }
-    default: break;
-    }
-}
 template <class T> struct ValueBox {
     bool present = false;
     T value{};

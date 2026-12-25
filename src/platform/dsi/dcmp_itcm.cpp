@@ -113,6 +113,26 @@ asm("    .section .itcm, \"ax\", %progbits\n"
     REGML_DCMP_WRAP(__aeabi_dcmpge, regml_dcmp_ba, ls, hi)
     REGML_DCMP_WRAP(__aeabi_dcmpgt, regml_dcmp_ba, cc, cs)
 
+    // a unordered with b: 1 if either operand is NaN, else 0.
+    "    .global __aeabi_dcmpun\n"
+    "    .type __aeabi_dcmpun, %function\n"
+    "__aeabi_dcmpun:\n"
+    "    mov     ip, r1, lsl #1\n"
+    "    mvns    ip, ip, asr #21\n"
+    "    bne     1f\n"
+    "    orrs    ip, r0, r1, lsl #12\n"
+    "    movne   r0, #1\n"
+    "    bxne    lr\n"
+    "1:  mov     ip, r3, lsl #1\n"
+    "    mvns    ip, ip, asr #21\n"
+    "    bne     2f\n"
+    "    orrs    ip, r2, r3, lsl #12\n"
+    "    movne   r0, #1\n"
+    "    bxne    lr\n"
+    "2:  mov     r0, #0\n"
+    "    bx      lr\n"
+    "    .size __aeabi_dcmpun, . - __aeabi_dcmpun\n"
+
     // __eqdf2 and __nedf2: 0 when equal, 1 otherwise (unordered included).
     "    .global __eqdf2\n"
     "    .global __nedf2\n"

@@ -32,7 +32,7 @@ constexpr std::uint64_t kRingSamples = 8192;
 constexpr std::uint64_t kRingGuard = 512;
 constexpr std::size_t kMaxStreams = 2;
 // Short sounds stay in RAM while they fit in this budget.
-constexpr std::size_t kSfxCacheBytes = 48 * 1024;
+constexpr std::size_t kSfxCacheBytes = 192 * 1024;
 constexpr std::uint64_t kNever = std::numeric_limits<std::uint64_t>::max();
 // The bus clock runs at 33513982 Hz; a timer tick is 1024 bus cycles.
 constexpr double kTicksPerSecond = 33513982.0 / 1024.0;
@@ -61,7 +61,7 @@ struct DsiAudioOutput::Impl {
         std::uint32_t next_byte = 0; // next ADPCM byte to read, after the 4-byte header
         bool high_nibble = false;
         std::uint8_t current = 0;
-        std::array<std::uint8_t, 2048> input{};
+        std::array<std::uint8_t, 8192> input{};
         std::size_t input_len = 0, input_pos = 0;
         bool finished = false;
         std::uint64_t written = 0;     // samples written since the channel started
@@ -76,12 +76,15 @@ struct DsiAudioOutput::Impl {
         int volume = -1;
         std::uint16_t freq = 0;
         std::uint64_t end_tick = kNever;
+        double last_gain = -1.0, last_pitch = -1.0, last_master = -1.0;
         std::shared_ptr<SfxData> sfx;
         std::unique_ptr<Stream> stream;
     };
 
     GameSession &session;
     int fd = -1;
+    std::uint32_t fd_pos = 0;
+    bool fd_pos_valid = false;
     std::unordered_map<int, HwVoice> hw;
     std::array<int, 16> owner{};
     std::unordered_map<const DsiSndpackEntry *, std::shared_ptr<SfxData>> sfx_cache;
@@ -110,14 +113,23 @@ struct DsiAudioOutput::Impl {
     }
 
     bool read_at(std::uint32_t offset, void *dst, std::size_t bytes) noexcept {
-        if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0)
-            return false;
+        if (!fd_pos_valid || fd_pos != offset) {
+            if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
+                fd_pos_valid = false;
+                return false;
+            }
+            fd_pos = offset;
+            fd_pos_valid = true;
+        }
         auto *p = static_cast<std::uint8_t *>(dst);
         while (bytes > 0) {
             const auto got = ::read(fd, p, bytes);
-            if (got <= 0)
+            if (got <= 0) {
+                fd_pos_valid = false;
                 return false;
+            }
             p += got;
+            fd_pos += static_cast<std::uint32_t>(got);
             bytes -= static_cast<std::size_t>(got);
         }
         return true;
@@ -244,18 +256,22 @@ struct DsiAudioOutput::Impl {
         return s.played_base + (now - s.segment_tick) * 512u / s.timer;
     }
     // Writes decoded samples up to `target` (samples since the channel started) into the ring.
-    void fill(Stream &s, std::uint64_t target) noexcept {
-        if (target <= s.written)
+    void fill(Stream &s, std::uint64_t target, std::uint64_t max_samples = kRingSamples) noexcept {
+        if (s.finished || target <= s.written)
             return;
-        const auto first = static_cast<std::size_t>(s.written % kRingSamples);
-        for (; s.written < target; ++s.written)
-            s.ring[static_cast<std::size_t>(s.written % kRingSamples)] = next_sample(s);
-        const auto last = static_cast<std::size_t>(s.written % kRingSamples);
+        constexpr std::size_t kRingMask = static_cast<std::size_t>(kRingSamples - 1);
+        const std::uint64_t capped_target = std::min(target, s.written + max_samples);
+        const auto first = static_cast<std::size_t>(s.written) & kRingMask;
+        std::int16_t *ring_ptr = s.ring.data();
+        for (; s.written < capped_target; ++s.written)
+            ring_ptr[static_cast<std::size_t>(s.written) & kRingMask] = next_sample(s);
+        const auto last = static_cast<std::size_t>(s.written) & kRingMask;
         if (last > first) {
-            DC_FlushRange(s.ring.data() + first, (last - first) * sizeof(std::int16_t));
+            DC_FlushRange(ring_ptr + first, (last - first) * sizeof(std::int16_t));
         } else {
-            DC_FlushRange(s.ring.data() + first, (kRingSamples - first) * sizeof(std::int16_t));
-            DC_FlushRange(s.ring.data(), last * sizeof(std::int16_t));
+            DC_FlushRange(ring_ptr + first, (kRingSamples - first) * sizeof(std::int16_t));
+            if (last > 0)
+                DC_FlushRange(ring_ptr, last * sizeof(std::int16_t));
         }
     }
     std::size_t active_streams() const noexcept {
@@ -280,13 +296,15 @@ struct DsiAudioOutput::Impl {
                 voice.stream = std::make_unique<Stream>();
                 voice.stream->entry = entry;
                 voice.stream->ring.assign(kRingSamples, 0);
+                DC_FlushRange(voice.stream->ring.data(), kRingSamples * sizeof(std::int16_t));
             }
             auto &s = *voice.stream;
             s.loop = info.loop;
+            s.finished = false;
             s.written = 0;
             s.played_base = 0;
             s.timer = sound_timer(freq);
-            fill(s, kRingSamples - kRingGuard);
+            fill(s, kRingSamples - kRingGuard, 4096);
             const int channel =
                 play(s.ring.data(), SoundFormat_16Bit, static_cast<u32>(kRingSamples * sizeof(std::int16_t)), freq,
                      volume, true, 0);
@@ -318,8 +336,15 @@ struct DsiAudioOutput::Impl {
             auto &voice = hw[info.id];
             voice.seen = true;
             voice.entry = info.entry;
-            const int volume = static_cast<int>(std::clamp(std::lround(info.gain * master * 127.0), 0L, 127L));
-            const auto freq = clamp_freq(static_cast<double>(info.entry->rate) * info.pitch);
+            const int volume = (info.gain == voice.last_gain && master == voice.last_master)
+                                   ? voice.volume
+                                   : static_cast<int>(std::clamp(std::lround(info.gain * master * 127.0), 0L, 127L));
+            const auto freq = (info.pitch == voice.last_pitch && voice.freq != 0)
+                                  ? voice.freq
+                                  : clamp_freq(static_cast<double>(info.entry->rate) * info.pitch);
+            voice.last_gain = info.gain;
+            voice.last_pitch = info.pitch;
+            voice.last_master = master;
             if (info.paused) {
                 if (voice.started && !voice.paused) {
                     kill(info.id, voice);
@@ -357,7 +382,8 @@ struct DsiAudioOutput::Impl {
                 const auto position = played(s, now);
                 if (s.written < position) // the game stalled longer than the buffer lasts: skip ahead
                     s.written = position;
-                fill(s, position + kRingSamples - kRingGuard);
+                const std::uint64_t ahead = s.written - position;
+                fill(s, position + kRingSamples - kRingGuard, ahead > 2048 ? 1024 : 2048);
             }
         }
         for (auto it = hw.begin(); it != hw.end();) {

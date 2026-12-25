@@ -1,13 +1,5 @@
 #include "canvas.hpp"
-#include "platform/wii/gpu.hpp"
-#if REGML_DSI
-#include "platform/dsi/gpu.hpp"
-#endif
-#if REGML_GLMODERN
-#include "glmodern/gl_gpu.hpp"
-#elif REGML_GX2
-#include "gx2/gx2_gpu.hpp"
-#endif
+#include "gpu_backend.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -712,129 +704,61 @@ std::uint64_t Canvas::dsi_surface_cache_key() const noexcept {
 }
 #endif
 void Canvas::gpu_target(bool enabled) {
-#if REGML_WII || REGML_DSI || REGML_GLMODERN || REGML_GX2
-    if (enabled == gpu_)
+    if constexpr (!gpu::available) {
+        (void)enabled;
         return;
-    if (enabled) {
-        std::vector<std::uint32_t>().swap(pixels_);
-        release_readback_scratch();
-#if REGML_WII
-        wii_gpu_set_blend_enable(blend_enabled_);
-        wii_gpu_set_blend_mode(blend_factors_[0], blend_factors_[1], blend_factors_[2], blend_factors_[3],
-                               blend_equations_[0], blend_equations_[1]);
-        wii_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-        wii_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
-                               (color_write_mask_ & 0x0000ff00U) != 0,
-                               (color_write_mask_ & 0x000000ffU) != 0,
-                               (color_write_mask_ & 0xff000000U) != 0);
-#elif REGML_DSI
-        dsi_gpu_set_blend_enable(blend_enabled_);
-        dsi_gpu_set_blend_mode(blend_factors_[0], blend_factors_[1], blend_factors_[2], blend_factors_[3],
-                               blend_equations_[0], blend_equations_[1]);
-        dsi_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-        dsi_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
-                               (color_write_mask_ & 0x0000ff00U) != 0,
-                               (color_write_mask_ & 0x000000ffU) != 0,
-                               (color_write_mask_ & 0xff000000U) != 0);
-#elif REGML_GLMODERN
-        glmodern::gl_gpu_set_blend_enable(blend_enabled_);
-        glmodern::gl_gpu_set_blend_mode(blend_factors_[0], blend_factors_[1], blend_factors_[2], blend_factors_[3],
-                                        blend_equations_[0], blend_equations_[1]);
-        glmodern::gl_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-        glmodern::gl_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
-                                        (color_write_mask_ & 0x0000ff00U) != 0,
-                                        (color_write_mask_ & 0x000000ffU) != 0,
-                                        (color_write_mask_ & 0xff000000U) != 0);
-#elif REGML_GX2
-        gx2::gx2_gpu_set_blend_enable(blend_enabled_);
-        gx2::gx2_gpu_set_blend_mode(blend_factors_[0], blend_factors_[1], blend_factors_[2], blend_factors_[3],
-                                    blend_equations_[0], blend_equations_[1]);
-        gx2::gx2_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-        gx2::gx2_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
-                                    (color_write_mask_ & 0x0000ff00U) != 0,
-                                    (color_write_mask_ & 0x000000ffU) != 0,
-                                    (color_write_mask_ & 0xff000000U) != 0);
-#endif
     } else {
-        pixels_.resize(static_cast<std::size_t>(width_) * height_, 0xff000000);
-#if REGML_WII
-        if (gpu_surface_id() != 0)
-            wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
-        wii_gpu_readback(width_, height_, pixels_);
-        gpu_surface_.reset();
-#elif REGML_DSI
-        if (gpu_surface_id() != 0)
-            dsi_gpu_surface_bind(gpu_surface_id(), width_, height_);
-        dsi_gpu_readback(width_, height_, pixels_);
-        gpu_surface_.reset();
-#elif REGML_GLMODERN
-        glmodern::gl_gpu_readback(width_, height_, pixels_);
-        gpu_surface_.reset();
-#elif REGML_GX2
-        gx2::gx2_gpu_readback(width_, height_, pixels_);
-        gpu_surface_.reset();
-#endif
-        release_readback_scratch();
-        mark_dsi_cache_dirty();
+        if (enabled == gpu_)
+            return;
+        if (enabled) {
+            std::vector<std::uint32_t>().swap(pixels_);
+            release_readback_scratch();
+            gpu::set_blend_enable(blend_enabled_);
+            gpu::set_blend_mode(blend_factors_[0], blend_factors_[1], blend_factors_[2], blend_factors_[3],
+                                blend_equations_[0], blend_equations_[1]);
+            gpu::set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
+            gpu::set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
+                                (color_write_mask_ & 0x0000ff00U) != 0,
+                                (color_write_mask_ & 0x000000ffU) != 0,
+                                (color_write_mask_ & 0xff000000U) != 0);
+        } else {
+            pixels_.resize(static_cast<std::size_t>(width_) * height_, 0xff000000);
+            if (gpu_surface_id() != 0)
+                gpu::surface_bind(gpu_surface_id(), width_, height_);
+            gpu::readback(width_, height_, pixels_);
+            gpu_surface_.reset();
+            release_readback_scratch();
+            mark_dsi_cache_dirty();
+        }
+        gpu_ = enabled;
     }
-    gpu_ = enabled;
-#else
-    (void)enabled;
-#endif
 }
 
 void Canvas::enable_gpu_surface() {
-#if REGML_WII || REGML_DSI || REGML_GLMODERN || REGML_GX2
-    if (gpu_surface_id() != 0)
+    if constexpr (!gpu::available) {
         return;
-#if REGML_WII
-    const std::uint32_t id = wii_gpu_surface_create(width_, height_);
-#elif REGML_DSI
-    const std::uint32_t id = dsi_gpu_surface_create(width_, height_);
-#elif REGML_GLMODERN
-    const std::uint32_t id = glmodern::gl_gpu_surface_create(width_, height_);
-#elif REGML_GX2
-    const std::uint32_t id = gx2::gx2_gpu_surface_create(width_, height_);
-#endif
-    if (id == 0)
-        return;
-    gpu_surface_ = std::shared_ptr<std::uint32_t>(new std::uint32_t(id), [](std::uint32_t *p) {
-        if (p) {
-#if REGML_WII
-            wii_gpu_surface_destroy(*p);
-#elif REGML_DSI
-            dsi_gpu_surface_destroy(*p);
-#elif REGML_GLMODERN
-            glmodern::gl_gpu_surface_destroy(*p);
-#elif REGML_GX2
-            gx2::gx2_gpu_surface_destroy(*p);
-#endif
-            delete p;
-        }
-    });
-    gpu_target(true);
-#endif
+    } else {
+        if (gpu_surface_id() != 0)
+            return;
+        const std::uint32_t id = gpu::surface_create(width_, height_);
+        if (id == 0)
+            return;
+        gpu_surface_ = std::shared_ptr<std::uint32_t>(new std::uint32_t(id), [](std::uint32_t *p) {
+            if (p) {
+                gpu::surface_destroy(*p);
+                delete p;
+            }
+        });
+        gpu_target(true);
+    }
 }
 
 void Canvas::blend_enable(bool enabled) noexcept {
     blend_enabled_ = enabled;
-#if REGML_WII
-    if (gpu_) {
-        wii_gpu_set_blend_enable(enabled);
+    if constexpr (gpu::available) {
+        if (gpu_)
+            gpu::set_blend_enable(enabled);
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_set_blend_enable(enabled);
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_set_blend_enable(enabled);
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_set_blend_enable(enabled);
-    }
-#endif
 }
 
 void Canvas::blend_mode(int source_rgb,
@@ -849,130 +773,54 @@ void Canvas::blend_mode(int source_rgb,
         blend_factors_ == std::array<int, 4>{5, 6, 5, 6} && blend_equations_ == std::array<int, 2>{0, 0};
     additive_blend_ =
         blend_factors_ == std::array<int, 4>{5, 2, 5, 2} && blend_equations_ == std::array<int, 2>{0, 0};
-#if REGML_WII
-    if (gpu_) {
-        wii_gpu_set_blend_mode(source_rgb, destination_rgb, source_alpha, destination_alpha,
-                               equation_rgb, equation_alpha);
+    if constexpr (gpu::available) {
+        if (gpu_)
+            gpu::set_blend_mode(source_rgb, destination_rgb, source_alpha, destination_alpha,
+                                equation_rgb, equation_alpha);
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_set_blend_mode(source_rgb, destination_rgb, source_alpha, destination_alpha,
-                               equation_rgb, equation_alpha);
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_set_blend_mode(source_rgb, destination_rgb, source_alpha, destination_alpha,
-                                        equation_rgb, equation_alpha);
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_set_blend_mode(source_rgb, destination_rgb, source_alpha, destination_alpha,
-                                    equation_rgb, equation_alpha);
-    }
-#endif
 }
 
 void Canvas::alpha_test_enable(bool enabled) noexcept {
     alpha_test_enabled_ = enabled;
-#if REGML_WII
-    if (gpu_) {
-        wii_gpu_set_alpha_test(enabled, static_cast<float>(alpha_test_ref_) / 255.0f);
+    if constexpr (gpu::available) {
+        if (gpu_)
+            gpu::set_alpha_test(enabled, static_cast<float>(alpha_test_ref_) / 255.0f);
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_set_alpha_test(enabled, static_cast<float>(alpha_test_ref_) / 255.0f);
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_set_alpha_test(enabled, static_cast<float>(alpha_test_ref_) / 255.0f);
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_set_alpha_test(enabled, static_cast<float>(alpha_test_ref_) / 255.0f);
-    }
-#endif
 }
 
 void Canvas::alpha_test_ref(unsigned value) noexcept {
     alpha_test_ref_ = value > 255 ? 255 : value;
-#if REGML_WII
-    if (gpu_) {
-        wii_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
+    if constexpr (gpu::available) {
+        if (gpu_)
+            gpu::set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-    }
-#endif
 }
 
 void Canvas::color_write_enable(bool red, bool green, bool blue, bool alpha) noexcept {
     color_write_mask_ = (red ? 0x00ff0000U : 0U) | (green ? 0x0000ff00U : 0U) |
                         (blue ? 0x000000ffU : 0U) | (alpha ? 0xff000000U : 0U);
-#if REGML_WII
-    if (gpu_) {
-        wii_gpu_set_color_mask(red, green, blue, alpha);
+    if constexpr (gpu::available) {
+        if (gpu_)
+            gpu::set_color_mask(red, green, blue, alpha);
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_set_color_mask(red, green, blue, alpha);
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_set_color_mask(red, green, blue, alpha);
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_set_color_mask(red, green, blue, alpha);
-    }
-#endif
 }
 bool Canvas::gpu_readback(std::span<std::uint32_t> pixels) const noexcept {
-#if REGML_WII
-    if (gpu_target())
-        wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
-    return wii_gpu_readback(width_, height_, pixels);
-#elif REGML_DSI
-    if (gpu_target())
-        dsi_gpu_surface_bind(gpu_surface_id(), width_, height_);
-    return dsi_gpu_readback(width_, height_, pixels);
-#elif REGML_GLMODERN
-    if (gpu_target())
-        glmodern::gl_gpu_surface_bind(gpu_surface_id(), width_, height_);
-    return glmodern::gl_gpu_readback(width_, height_, pixels);
-#elif REGML_GX2
-    if (gpu_target())
-        gx2::gx2_gpu_surface_bind(gpu_surface_id(), width_, height_);
-    return gx2::gx2_gpu_readback(width_, height_, pixels);
-#else
-    (void)pixels;
-    return false;
-#endif
+    if constexpr (gpu::available) {
+        if (gpu_target())
+            gpu::surface_bind(gpu_surface_id(), width_, height_);
+        return gpu::readback(width_, height_, pixels);
+    } else {
+        (void)pixels;
+        return false;
+    }
 }
 std::uint32_t Canvas::pixel(int x, int y) const {
     if (x < 0 || y < 0 || x >= width_ || y >= height_)
         throw Error(ErrorKind::usage, "pixel is outside framebuffer");
-#if REGML_WII
-    if (gpu_)
-        return wii_gpu_surface_pixel(gpu_surface_id(), x, y);
-#elif REGML_DSI
-    if (gpu_)
-        return dsi_gpu_surface_pixel(gpu_surface_id(), x, y);
-#elif REGML_GLMODERN
-    if (gpu_)
-        return glmodern::gl_gpu_surface_pixel(gpu_surface_id(), x, y);
-#elif REGML_GX2
-    if (gpu_)
-        return gx2::gx2_gpu_pixel(x, y);
-#endif
+    if constexpr (gpu::available) {
+        if (gpu_)
+            return gpu::surface_pixel(gpu_surface_id(), x, y);
+    }
     return pixels_[static_cast<std::size_t>(y) * static_cast<std::size_t>(width_) +
                    static_cast<std::size_t>(x)];
 }
@@ -980,51 +828,18 @@ void Canvas::clear(std::uint32_t bgr, double alpha) {
     const auto a = static_cast<std::uint32_t>(
         std::lround(std::clamp(std::isfinite(alpha) ? alpha : 0.0, 0.0, 1.0) * 255.0));
     const auto argb = (a << 24) | to_rgb(bgr);
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_) {
         if (gpu_surface_id() != 0) {
-            wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
-            wii_gpu_surface_clear(argb);
+            gpu::surface_bind(gpu_surface_id(), width_, height_);
+            gpu::surface_clear(argb);
             return;
         }
-        wii_gpu_begin();
-        wii_gpu_box(0, 0, width_, height_, argb);
+        gpu::begin();
+        gpu::box(0, 0, width_, height_, argb);
         return;
     }
-#elif REGML_DSI
-    if (gpu_) {
-        if (gpu_surface_id() != 0) {
-            dsi_gpu_surface_bind(gpu_surface_id(), width_, height_);
-            dsi_gpu_surface_clear(argb);
-            return;
-        }
-        dsi_gpu_begin();
-        dsi_gpu_box(0, 0, width_, height_, argb);
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        if (gpu_surface_id() != 0) {
-            glmodern::gl_gpu_surface_bind(gpu_surface_id(), width_, height_);
-            glmodern::gl_gpu_surface_clear(argb);
-            return;
-        }
-        glmodern::gl_gpu_begin();
-        glmodern::gl_gpu_box(0, 0, width_, height_, argb);
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        if (gpu_surface_id() != 0) {
-            gx2::gx2_gpu_surface_bind(gpu_surface_id(), width_, height_);
-            gx2::gx2_gpu_surface_clear(argb);
-            return;
-        }
-        gx2::gx2_gpu_begin();
-        gx2::gx2_gpu_box(0, 0, width_, height_, argb);
-        return;
-    }
-#endif
+}
     mark_dsi_cache_dirty();
     if (color_write_all()) {
         std::fill(pixels_.begin(), pixels_.end(), argb);
@@ -1035,31 +850,13 @@ void Canvas::clear(std::uint32_t bgr, double alpha) {
             store_pixel(x, y, argb);
 }
 void Canvas::clear_transparent() noexcept {
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_ && gpu_surface_id() != 0) {
-        wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
-        wii_gpu_surface_clear(0x00000000U);
+        gpu::surface_bind(gpu_surface_id(), width_, height_);
+        gpu::surface_clear(0x00000000U);
         return;
     }
-#elif REGML_DSI
-    if (gpu_ && gpu_surface_id() != 0) {
-        dsi_gpu_surface_bind(gpu_surface_id(), width_, height_);
-        dsi_gpu_surface_clear(0x00000000U);
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_ && gpu_surface_id() != 0) {
-        glmodern::gl_gpu_surface_bind(gpu_surface_id(), width_, height_);
-        glmodern::gl_gpu_surface_clear(0x00000000U);
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_ && gpu_surface_id() != 0) {
-        gx2::gx2_gpu_surface_bind(gpu_surface_id(), width_, height_);
-        gx2::gx2_gpu_surface_clear(0x00000000U);
-        return;
-    }
-#endif
+}
     mark_dsi_cache_dirty();
     if (color_write_all()) {
         std::fill(pixels_.begin(), pixels_.end(), 0);
@@ -1094,39 +891,15 @@ void Canvas::rgba_pixel_tinted(int x, int y, std::uint32_t rgba, unsigned tint, 
             : static_cast<unsigned>(static_cast<double>(rgba >> 24) * std::clamp(opacity, 0.0, 1.0) + 0.5);
     if (alpha_test_enabled_ && source_alpha <= alpha_test_ref_)
         return;
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_) {
         unsigned rgb = 0;
         for (unsigned shift : {0U, 8U, 16U})
             rgb |= ((rgba >> shift & 255) * (tint >> shift & 255) / 255) << shift;
-        wii_gpu_box(x, y, 1, 1, (source_alpha << 24) | rgb);
+        gpu::box(x, y, 1, 1, (source_alpha << 24) | rgb);
         return;
     }
-#elif REGML_DSI
-    if (gpu_) {
-        unsigned rgb = 0;
-        for (unsigned shift : {0U, 8U, 16U})
-            rgb |= ((rgba >> shift & 255) * (tint >> shift & 255) / 255) << shift;
-        dsi_gpu_box(x, y, 1, 1, (source_alpha << 24) | rgb);
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        unsigned rgb = 0;
-        for (unsigned shift : {0U, 8U, 16U})
-            rgb |= ((rgba >> shift & 255) * (tint >> shift & 255) / 255) << shift;
-        glmodern::gl_gpu_box(x, y, 1, 1, (source_alpha << 24) | rgb);
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        unsigned rgb = 0;
-        for (unsigned shift : {0U, 8U, 16U})
-            rgb |= ((rgba >> shift & 255) * (tint >> shift & 255) / 255) << shift;
-        gx2::gx2_gpu_box(x, y, 1, 1, (source_alpha << 24) | rgb);
-        return;
-    }
-#endif
+}
     if (!blend_enabled_) {
         const unsigned red = ((rgba >> 16) & 255) * ((tint >> 16) & 255) / 255;
         const unsigned green = ((rgba >> 8) & 255) * ((tint >> 8) & 255) / 255;
@@ -1368,27 +1141,12 @@ void Canvas::rgba_span(int x, int y, int count, std::uint32_t rgba, unsigned tin
     const unsigned red = plain ? (rgba >> 16) & 255 : ((rgba >> 16) & 255) * ((tint >> 16) & 255) / 255;
     const unsigned green = plain ? (rgba >> 8) & 255 : ((rgba >> 8) & 255) * ((tint >> 8) & 255) / 255;
     const unsigned blue = plain ? rgba & 255 : (rgba & 255) * (tint & 255) / 255;
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_) {
-        wii_gpu_box(x, y, end - x, 1, (alpha << 24) | (red << 16) | (green << 8) | blue);
+        gpu::box(x, y, end - x, 1, (alpha << 24) | (red << 16) | (green << 8) | blue);
         return;
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_box(x, y, end - x, 1, (alpha << 24) | (red << 16) | (green << 8) | blue);
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_box(x, y, end - x, 1, (alpha << 24) | (red << 16) | (green << 8) | blue);
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_box(x, y, end - x, 1, (alpha << 24) | (red << 16) | (green << 8) | blue);
-        return;
-    }
-#endif
+}
     auto *row = pixels_.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width_);
     if (alpha == 255) {
         std::fill(row + x, row + end, 0xff000000 | (red << 16) | (green << 8) | blue);
@@ -1859,96 +1617,49 @@ void Canvas::draw_surface(const Canvas &source,
     if (sx == 0 || sy == 0 || source.width_ == 0 || source.height_ == 0 ||
         (opacity <= 0 && standard_alpha_blend))
         return;
-#if REGML_WII
-    if (gpu_) {
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (wii_gpu_surface_draw(source.gpu_surface_id(), 0, 0, source.width_, source.height_, x, y,
-                                     source.width_ * sx, source.height_ * sy, angle, to_rgb(tint),
-                                     opacity))
-                return;
-        }
-        if (&source == this || source.gpu_) {
-            bool ok = false;
-            try {
-                readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-                ok = source.gpu_readback(readback_scratch_);
-            } catch (const std::bad_alloc &) {
-                ok = false;
+if constexpr (gpu::available) {
+        if (gpu_) {
+            if (source.gpu_surface_id() != 0 && &source != this) {
+                if (gpu::surface_draw(source.gpu_surface_id(), 0, 0, source.width_, source.height_, x, y,
+                                      source.width_ * sx, source.height_ * sy, angle, to_rgb(tint),
+                                      opacity))
+                    return;
             }
-            if (ok)
-                wii_gpu_image(readback_scratch_, source.width_, 0, 0, source.width_, source.height_, x, y,
-                              source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
-            release_readback_scratch();
-            if (!ok)
+            if (&source == this || source.gpu_) {
+#if REGML_DSI
                 return;
-        } else {
-            wii_gpu_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, x, y,
-                          source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
-        }
-        return;
-    }
-#elif REGML_DSI
-    if (gpu_) {
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (dsi_gpu_surface_draw(source.gpu_surface_id(), 0, 0, source.width_, source.height_, x, y,
-                                     source.width_ * sx, source.height_ * sy, angle, to_rgb(tint),
-                                     opacity))
-                return;
-        }
-        if (&source == this || source.gpu_) {
-            return;
-        } else {
-            const std::uint64_t key = source.dsi_surface_cache_key();
-            if (source.dsi_cache_dirty_) {
-                dsi_gpu_invalidate_cached_image(key);
-                source.dsi_cache_dirty_ = false;
-            }
-            dsi_gpu_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, x, y,
-                          source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity, key);
-        }
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (glmodern::gl_gpu_surface_draw(source.gpu_surface_id(), 0, 0, source.width_, source.height_, x, y,
-                                              source.width_ * sx, source.height_ * sy, angle, to_rgb(tint),
-                                              opacity))
-                return;
-        }
-        if (&source == this || source.gpu_) {
-            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-            if (!source.gpu_readback(readback_scratch_))
-                return;
-            glmodern::gl_gpu_image(readback_scratch_, source.width_, 0, 0, source.width_, source.height_, x, y,
-                                   source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
-        } else {
-            glmodern::gl_gpu_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, x, y,
-                                   source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
-        }
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (gx2::gx2_gpu_surface_draw(source.gpu_surface_id(), 0, 0, source.width_, source.height_, x, y,
-                                          source.width_ * sx, source.height_ * sy, angle, to_rgb(tint),
-                                          opacity))
-                return;
-        }
-        if (&source == this || source.gpu_) {
-            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-            if (!source.gpu_readback(readback_scratch_))
-                return;
-            gx2::gx2_gpu_image(readback_scratch_, source.width_, 0, 0, source.width_, source.height_, x, y,
+#else
+                bool ok = false;
+                try {
+                    readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+                    ok = source.gpu_readback(readback_scratch_);
+                } catch (const std::bad_alloc &) {
+                    ok = false;
+                }
+                if (ok)
+                    gpu::image(readback_scratch_, source.width_, 0, 0, source.width_, source.height_, x, y,
                                source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
-        } else {
-            gx2::gx2_gpu_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, x, y,
-                               source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
-        }
-        return;
-    }
+                release_readback_scratch();
+                if (!ok)
+                    return;
 #endif
+            } else {
+#if REGML_DSI
+                const std::uint64_t key = source.dsi_surface_cache_key();
+                if (source.dsi_cache_dirty_) {
+                    dsi_gpu_invalidate_cached_image(key);
+                    source.dsi_cache_dirty_ = false;
+                }
+                gpu::image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, x, y,
+                           source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity, key);
+#else
+                gpu::image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, x, y,
+                           source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
+#endif
+            }
+            return;
+        }
+    }
     if (render_scale_ != 1) {
         const double radians = angle * 3.141592653589793 / 180, cs = std::cos(radians),
                      sn = std::sin(radians);
@@ -2062,142 +1773,67 @@ void Canvas::draw_surface_part(const Canvas &source,
     const double source_right = clipped_right * source_scale;
     const double source_bottom = clipped_bottom * source_scale;
 
-#if REGML_WII
-    if (gpu_) {
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (wii_gpu_surface_draw(
-                    source.gpu_surface_id(), std::floor(source_left), std::floor(source_top),
-                    std::ceil(source_right) - std::floor(source_left),
-                    std::ceil(source_bottom) - std::floor(source_top), draw_x, draw_y, draw_width, draw_height, 0,
-                    to_rgb(tint), opacity))
-                return;
-        }
-        if (&source == this || source.gpu_) {
-            bool ok = false;
-            try {
-                readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-                ok = source.gpu_readback(readback_scratch_);
-            } catch (const std::bad_alloc &) {
-                ok = false;
-            }
-            if (ok)
-                wii_gpu_image(readback_scratch_, source.width_, static_cast<int>(std::floor(source_left)),
-                              static_cast<int>(std::floor(source_top)),
-                              static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
-                              static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
-                              draw_width, draw_height, 0, to_rgb(tint), opacity);
-            release_readback_scratch();
-            if (!ok)
-                return;
-        } else {
-            wii_gpu_image(source.pixels_, source.width_, static_cast<int>(std::floor(source_left)),
-                          static_cast<int>(std::floor(source_top)),
-                          static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
-                          static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
-                          draw_width, draw_height, 0, to_rgb(tint), opacity);
-        }
-        return;
-    }
-#elif REGML_DSI
-    if (gpu_) {
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (dsi_gpu_surface_draw(
-                    source.gpu_surface_id(), std::floor(source_left), std::floor(source_top),
-                    std::ceil(source_right) - std::floor(source_left),
-                    std::ceil(source_bottom) - std::floor(source_top), draw_x, draw_y, draw_width, draw_height, 0,
-                    to_rgb(tint), opacity))
-                return;
-        }
-        if (&source == this || source.gpu_) {
-            return;
-        } else {
+if constexpr (gpu::available) {
+        if (gpu_) {
             const int src_l = static_cast<int>(std::floor(source_left));
             const int src_t = static_cast<int>(std::floor(source_top));
             const int src_w = static_cast<int>(std::ceil(source_right)) - src_l;
             const int src_h = static_cast<int>(std::ceil(source_bottom)) - src_t;
-            const std::uint64_t key = source.dsi_surface_cache_key();
-            if (source.dsi_cache_dirty_) {
-                dsi_gpu_invalidate_cached_image(key);
-                source.dsi_cache_dirty_ = false;
+            if (source.gpu_surface_id() != 0 && &source != this) {
+                if (gpu::surface_draw(source.gpu_surface_id(), src_l, src_t, src_w, src_h, draw_x, draw_y,
+                                      draw_width, draw_height, 0, to_rgb(tint), opacity))
+                    return;
             }
-            if (!dsi_gpu_has_cached_image(key)) {
-                dsi_gpu_preload_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, key);
-            }
-            bool drawn = false;
-            if (source.width_ > 0 && source.height_ > 0 && src_w > 0 && src_h > 0) {
-                const float inv_w = 1.0f / static_cast<float>(source.width_);
-                const float inv_h = 1.0f / static_cast<float>(source.height_);
-                const float u0 = static_cast<float>(src_l) * inv_w;
-                const float v0 = static_cast<float>(src_t) * inv_h;
-                const float u1 = static_cast<float>(src_l + src_w) * inv_w;
-                const float v1 = static_cast<float>(src_t + src_h) * inv_h;
-                drawn = dsi_gpu_cached_sub_image(draw_x, draw_y, draw_width, draw_height, u0, v0, u1, v1,
-                                                 to_rgb(tint), opacity, key);
-            }
-            if (!drawn) {
-                dsi_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
-                              draw_width, draw_height, 0, to_rgb(tint), opacity);
-            }
-        }
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (glmodern::gl_gpu_surface_draw(
-                    source.gpu_surface_id(), std::floor(source_left), std::floor(source_top),
-                    std::ceil(source_right) - std::floor(source_left),
-                    std::ceil(source_bottom) - std::floor(source_top), draw_x, draw_y, draw_width, draw_height, 0,
-                    to_rgb(tint), opacity))
+            if (&source == this || source.gpu_) {
+#if REGML_DSI
                 return;
-        }
-        if (&source == this || source.gpu_) {
-            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-            if (!source.gpu_readback(readback_scratch_))
-                return;
-            glmodern::gl_gpu_image(readback_scratch_, source.width_, static_cast<int>(std::floor(source_left)),
-                                   static_cast<int>(std::floor(source_top)),
-                                   static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
-                                   static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
-                                   draw_width, draw_height, 0, to_rgb(tint), opacity);
-        } else {
-            glmodern::gl_gpu_image(source.pixels_, source.width_, static_cast<int>(std::floor(source_left)),
-                                   static_cast<int>(std::floor(source_top)),
-                                   static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
-                                   static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
-                                   draw_width, draw_height, 0, to_rgb(tint), opacity);
-        }
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (gx2::gx2_gpu_surface_draw(
-                    source.gpu_surface_id(), std::floor(source_left), std::floor(source_top),
-                    std::ceil(source_right) - std::floor(source_left),
-                    std::ceil(source_bottom) - std::floor(source_top), draw_x, draw_y, draw_width, draw_height, 0,
-                    to_rgb(tint), opacity))
-                return;
-        }
-        if (&source == this || source.gpu_) {
-            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-            if (!source.gpu_readback(readback_scratch_))
-                return;
-            gx2::gx2_gpu_image(readback_scratch_, source.width_, static_cast<int>(std::floor(source_left)),
-                               static_cast<int>(std::floor(source_top)),
-                               static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
-                               static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
+#else
+                bool ok = false;
+                try {
+                    readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+                    ok = source.gpu_readback(readback_scratch_);
+                } catch (const std::bad_alloc &) {
+                    ok = false;
+                }
+                if (ok)
+                    gpu::image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
                                draw_width, draw_height, 0, to_rgb(tint), opacity);
-        } else {
-            gx2::gx2_gpu_image(source.pixels_, source.width_, static_cast<int>(std::floor(source_left)),
-                               static_cast<int>(std::floor(source_top)),
-                               static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
-                               static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
-                               draw_width, draw_height, 0, to_rgb(tint), opacity);
-        }
-        return;
-    }
+                release_readback_scratch();
+                if (!ok)
+                    return;
 #endif
+            } else {
+#if REGML_DSI
+                const std::uint64_t key = source.dsi_surface_cache_key();
+                if (source.dsi_cache_dirty_) {
+                    dsi_gpu_invalidate_cached_image(key);
+                    source.dsi_cache_dirty_ = false;
+                }
+                if (!gpu::has_cached_image(key)) {
+                    gpu::preload_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, key);
+                }
+                bool drawn = false;
+                if (source.width_ > 0 && source.height_ > 0 && src_w > 0 && src_h > 0) {
+                    const float inv_w = 1.0f / static_cast<float>(source.width_);
+                    const float inv_h = 1.0f / static_cast<float>(source.height_);
+                    drawn = gpu::cached_sub_image(draw_x, draw_y, draw_width, draw_height,
+                                                  static_cast<float>(src_l) * inv_w,
+                                                  static_cast<float>(src_t) * inv_h,
+                                                  static_cast<float>(src_l + src_w) * inv_w,
+                                                  static_cast<float>(src_t + src_h) * inv_h,
+                                                  to_rgb(tint), opacity, key);
+                }
+                if (!drawn)
+                    gpu::image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
+                               draw_width, draw_height, 0, to_rgb(tint), opacity);
+#else
+                gpu::image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
+                           draw_width, draw_height, 0, to_rgb(tint), opacity);
+#endif
+            }
+            return;
+        }
+    }
 
     std::vector<std::uint32_t> readback;
     std::span<const std::uint32_t> source_pixels = source.pixels_;
@@ -2279,166 +1915,74 @@ void Canvas::copy_surface_part(const Canvas &source,
     const double source_right = clipped_right * source_scale;
     const double source_bottom = clipped_bottom * source_scale;
 
-#if REGML_WII || REGML_DSI || REGML_GLMODERN || REGML_GX2
-    if (gpu_) {
-        const int src_l = static_cast<int>(std::floor(source_left));
-        const int src_t = static_cast<int>(std::floor(source_top));
-        const int src_w = static_cast<int>(std::ceil(source_right)) - src_l;
-        const int src_h = static_cast<int>(std::ceil(source_bottom)) - src_t;
-        if (src_w <= 0 || src_h <= 0)
-            return;
-#if REGML_WII
-        auto restore_wii_state = [&]() {
-            wii_gpu_set_blend_enable(blend_enabled_);
-            wii_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-            wii_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
-                                   (color_write_mask_ & 0x0000ff00U) != 0,
-                                   (color_write_mask_ & 0x000000ffU) != 0,
-                                   (color_write_mask_ & 0xff000000U) != 0);
-        };
-        wii_gpu_set_blend_enable(false);
-        wii_gpu_set_alpha_test(false, 0.0f);
-        wii_gpu_set_color_mask(true, true, true, true);
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (wii_gpu_surface_draw(source.gpu_surface_id(), src_l, src_t, src_w, src_h, draw_x,
-                                     draw_y, draw_width, draw_height, 0, 0xffffff, 1.0)) {
-                restore_wii_state();
+if constexpr (gpu::available) {
+        if (gpu_) {
+            const int src_l = static_cast<int>(std::floor(source_left));
+            const int src_t = static_cast<int>(std::floor(source_top));
+            const int src_w = static_cast<int>(std::ceil(source_right)) - src_l;
+            const int src_h = static_cast<int>(std::ceil(source_bottom)) - src_t;
+            if (src_w <= 0 || src_h <= 0)
                 return;
+            struct ScopedState {
+                Canvas *c;
+                ~ScopedState() {
+                    gpu::set_blend_enable(c->blend_enabled_);
+                    gpu::set_alpha_test(c->alpha_test_enabled_, static_cast<float>(c->alpha_test_ref_) / 255.0f);
+                    gpu::set_color_mask((c->color_write_mask_ & 0x00ff0000U) != 0,
+                                        (c->color_write_mask_ & 0x0000ff00U) != 0,
+                                        (c->color_write_mask_ & 0x000000ffU) != 0,
+                                        (c->color_write_mask_ & 0xff000000U) != 0);
+                }
+            } restore{this};
+            gpu::set_blend_enable(false);
+            gpu::set_alpha_test(false, 0.0f);
+            gpu::set_color_mask(true, true, true, true);
+            if (source.gpu_surface_id() != 0 && &source != this) {
+                if (gpu::surface_draw(source.gpu_surface_id(), src_l, src_t, src_w, src_h, draw_x, draw_y,
+                                      draw_width, draw_height, 0, 0xffffff, 1.0))
+                    return;
             }
-        }
-        if (&source == this || source.gpu_) {
-            try {
-                readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-                if (source.gpu_readback(readback_scratch_))
-                    wii_gpu_image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x,
-                                  draw_y, draw_width, draw_height, 0, 0xffffff, 1.0);
-            } catch (const std::bad_alloc &) {
-            }
-            release_readback_scratch();
-        } else {
-            wii_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
-                          draw_width, draw_height, 0, 0xffffff, 1.0);
-        }
-        restore_wii_state();
-        return;
-#elif REGML_DSI
-        auto restore_dsi_state = [&]() {
-            dsi_gpu_set_blend_enable(blend_enabled_);
-            dsi_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-            dsi_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
-                                   (color_write_mask_ & 0x0000ff00U) != 0,
-                                   (color_write_mask_ & 0x000000ffU) != 0,
-                                   (color_write_mask_ & 0xff000000U) != 0);
-        };
-        dsi_gpu_set_blend_enable(false);
-        dsi_gpu_set_alpha_test(false, 0.0f);
-        dsi_gpu_set_color_mask(true, true, true, true);
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (dsi_gpu_surface_draw(source.gpu_surface_id(), src_l, src_t, src_w, src_h, draw_x,
-                                     draw_y, draw_width, draw_height, 0, 0xffffff, 1.0)) {
-                restore_dsi_state();
-                return;
-            }
-        }
-        if (&source == this || source.gpu_) {
-            try {
-                readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-                if (source.gpu_readback(readback_scratch_))
-                    dsi_gpu_image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x,
-                                  draw_y, draw_width, draw_height, 0, 0xffffff, 1.0);
-            } catch (const std::bad_alloc &) {
-            }
-            release_readback_scratch();
-        } else {
-            const std::uint64_t key = source.dsi_surface_cache_key();
-            if (source.dsi_cache_dirty_) {
-                dsi_gpu_invalidate_cached_image(key);
-                source.dsi_cache_dirty_ = false;
-            }
-            if (!dsi_gpu_has_cached_image(key)) {
-                dsi_gpu_preload_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, key);
-            }
-            bool drawn = false;
-            if (source.width_ > 0 && source.height_ > 0) {
-                const float inv_w = 1.0f / static_cast<float>(source.width_);
-                const float inv_h = 1.0f / static_cast<float>(source.height_);
-                const float u0 = static_cast<float>(src_l) * inv_w;
-                const float v0 = static_cast<float>(src_t) * inv_h;
-                const float u1 = static_cast<float>(src_l + src_w) * inv_w;
-                const float v1 = static_cast<float>(src_t + src_h) * inv_h;
-                drawn = dsi_gpu_cached_sub_image(draw_x, draw_y, draw_width, draw_height, u0, v0, u1, v1,
-                                                 0xffffff, 1.0, key);
-            }
-            if (!drawn) {
-                dsi_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
-                              draw_width, draw_height, 0, 0xffffff, 1.0);
-            }
-        }
-        restore_dsi_state();
-        return;
-#elif REGML_GLMODERN
-        auto restore_gl_state = [&]() {
-            glmodern::gl_gpu_set_blend_enable(blend_enabled_);
-            glmodern::gl_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-            glmodern::gl_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
-                                            (color_write_mask_ & 0x0000ff00U) != 0,
-                                            (color_write_mask_ & 0x000000ffU) != 0,
-                                            (color_write_mask_ & 0xff000000U) != 0);
-        };
-        glmodern::gl_gpu_set_blend_enable(false);
-        glmodern::gl_gpu_set_alpha_test(false, 0.0f);
-        glmodern::gl_gpu_set_color_mask(true, true, true, true);
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (glmodern::gl_gpu_surface_draw(source.gpu_surface_id(), src_l, src_t, src_w, src_h, draw_x,
-                                              draw_y, draw_width, draw_height, 0, 0xffffff, 1.0)) {
-                restore_gl_state();
-                return;
-            }
-        }
-        if (&source == this || source.gpu_) {
-            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-            if (source.gpu_readback(readback_scratch_))
-                glmodern::gl_gpu_image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x,
-                                       draw_y, draw_width, draw_height, 0, 0xffffff, 1.0);
-        } else {
-            glmodern::gl_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x,
+            if (&source == this || source.gpu_) {
+                try {
+                    readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+                    if (source.gpu_readback(readback_scratch_))
+                        gpu::image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x,
                                    draw_y, draw_width, draw_height, 0, 0xffffff, 1.0);
-        }
-        restore_gl_state();
-        return;
-#elif REGML_GX2
-        auto restore_gx2_state = [&]() {
-            gx2::gx2_gpu_set_blend_enable(blend_enabled_);
-            gx2::gx2_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
-            gx2::gx2_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
-                                        (color_write_mask_ & 0x0000ff00U) != 0,
-                                        (color_write_mask_ & 0x000000ffU) != 0,
-                                        (color_write_mask_ & 0xff000000U) != 0);
-        };
-        gx2::gx2_gpu_set_blend_enable(false);
-        gx2::gx2_gpu_set_alpha_test(false, 0.0f);
-        gx2::gx2_gpu_set_color_mask(true, true, true, true);
-        if (source.gpu_surface_id() != 0 && &source != this) {
-            if (gx2::gx2_gpu_surface_draw(source.gpu_surface_id(), src_l, src_t, src_w, src_h, draw_x,
-                                          draw_y, draw_width, draw_height, 0, 0xffffff, 1.0)) {
-                restore_gx2_state();
-                return;
-            }
-        }
-        if (&source == this || source.gpu_) {
-            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-            if (source.gpu_readback(readback_scratch_))
-                gx2::gx2_gpu_image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x,
-                                   draw_y, draw_width, draw_height, 0, 0xffffff, 1.0);
-        } else {
-            gx2::gx2_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
+                } catch (const std::bad_alloc &) {
+                }
+                release_readback_scratch();
+            } else {
+#if REGML_DSI
+                const std::uint64_t key = source.dsi_surface_cache_key();
+                if (source.dsi_cache_dirty_) {
+                    dsi_gpu_invalidate_cached_image(key);
+                    source.dsi_cache_dirty_ = false;
+                }
+                if (!gpu::has_cached_image(key)) {
+                    gpu::preload_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, key);
+                }
+                bool drawn = false;
+                if (source.width_ > 0 && source.height_ > 0) {
+                    const float inv_w = 1.0f / static_cast<float>(source.width_);
+                    const float inv_h = 1.0f / static_cast<float>(source.height_);
+                    drawn = gpu::cached_sub_image(draw_x, draw_y, draw_width, draw_height,
+                                                  static_cast<float>(src_l) * inv_w,
+                                                  static_cast<float>(src_t) * inv_h,
+                                                  static_cast<float>(src_l + src_w) * inv_w,
+                                                  static_cast<float>(src_t + src_h) * inv_h,
+                                                  0xffffff, 1.0, key);
+                }
+                if (!drawn)
+                    gpu::image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
                                draw_width, draw_height, 0, 0xffffff, 1.0);
+#else
+                gpu::image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
+                           draw_width, draw_height, 0, 0xffffff, 1.0);
+#endif
+            }
+            return;
         }
-        restore_gx2_state();
-        return;
-#endif
     }
-#endif
 
     std::span<const std::uint32_t> source_pixels = source.pixels_;
     if (source_pixels.size() != static_cast<std::size_t>(source.width_) * source.height_) {
@@ -2559,27 +2103,12 @@ void Canvas::plot(int x, int y) {
     plot_in_bounds(x, y);
 }
 void Canvas::plot_in_bounds(int x, int y) {
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_) {
-        wii_gpu_box(x, y, 1, 1, (alpha_ << 24) | rgb_);
+        gpu::box(x, y, 1, 1, (alpha_ << 24) | rgb_);
         return;
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_box(x, y, 1, 1, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_box(x, y, 1, 1, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_box(x, y, 1, 1, (alpha_ << 24) | rgb_);
-        return;
-    }
-#endif
+}
     auto &dest =
         pixels_[static_cast<std::size_t>(y) * static_cast<std::size_t>(width_) + static_cast<std::size_t>(x)];
     if (!blend_enabled_) {
@@ -2609,27 +2138,12 @@ void Canvas::plot_span_in_bounds(int left, int right, int y) {
     right = std::min(right, width_);
     if (left >= right || (alpha_test_enabled_ && alpha_ <= alpha_test_ref_))
         return;
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_) {
-        wii_gpu_box(left, y, right - left, 1, (alpha_ << 24) | rgb_);
+        gpu::box(left, y, right - left, 1, (alpha_ << 24) | rgb_);
         return;
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_box(left, y, right - left, 1, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_box(left, y, right - left, 1, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_box(left, y, right - left, 1, (alpha_ << 24) | rgb_);
-        return;
-    }
-#endif
+}
     mark_dsi_cache_dirty();
     auto *row = pixels_.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width_);
     const auto rgba = (alpha_ << 24) | rgb_;
@@ -2678,99 +2192,30 @@ void Canvas::rectangle(double x1, double y1, double x2, double y2, bool outline)
     const int b = static_cast<int>(std::clamp(bottom, 0.0, static_cast<double>(height_)));
     if (l >= r || t >= b)
         return;
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_) {
         if (!outline) {
-            wii_gpu_box(l, t, r - l, b - t, (alpha_ << 24) | rgb_);
+            gpu::box(l, t, r - l, b - t, (alpha_ << 24) | rgb_);
             return;
         }
         if (color_write_all() && blend_enabled_ && !alpha_test_enabled_ && standard_blend()) {
             const auto rgba = (alpha_ << 24) | rgb_;
             if (t == top)
-                wii_gpu_box(l, t, r - l, 1, rgba);
+                gpu::box(l, t, r - l, 1, rgba);
             if (b - 1 == bottom - 1 && b - 1 != top)
-                wii_gpu_box(l, b - 1, r - l, 1, rgba);
+                gpu::box(l, b - 1, r - l, 1, rgba);
             const int inner_t = (t == top) ? t + 1 : t;
             const int inner_b = (b - 1 == bottom - 1) ? b - 1 : b;
             if (inner_t < inner_b) {
                 if (l == left)
-                    wii_gpu_box(l, inner_t, 1, inner_b - inner_t, rgba);
+                    gpu::box(l, inner_t, 1, inner_b - inner_t, rgba);
                 if (r - 1 == right - 1 && r - 1 != left)
-                    wii_gpu_box(r - 1, inner_t, 1, inner_b - inner_t, rgba);
+                    gpu::box(r - 1, inner_t, 1, inner_b - inner_t, rgba);
             }
             return;
         }
     }
-#elif REGML_DSI
-    if (gpu_) {
-        if (!outline) {
-            dsi_gpu_box(l, t, r - l, b - t, (alpha_ << 24) | rgb_);
-            return;
-        }
-        if (color_write_all() && blend_enabled_ && !alpha_test_enabled_ && standard_blend()) {
-            const auto rgba = (alpha_ << 24) | rgb_;
-            if (t == top)
-                dsi_gpu_box(l, t, r - l, 1, rgba);
-            if (b - 1 == bottom - 1 && b - 1 != top)
-                dsi_gpu_box(l, b - 1, r - l, 1, rgba);
-            const int inner_t = (t == top) ? t + 1 : t;
-            const int inner_b = (b - 1 == bottom - 1) ? b - 1 : b;
-            if (inner_t < inner_b) {
-                if (l == left)
-                    dsi_gpu_box(l, inner_t, 1, inner_b - inner_t, rgba);
-                if (r - 1 == right - 1 && r - 1 != left)
-                    dsi_gpu_box(r - 1, inner_t, 1, inner_b - inner_t, rgba);
-            }
-            return;
-        }
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        if (!outline) {
-            glmodern::gl_gpu_box(l, t, r - l, b - t, (alpha_ << 24) | rgb_);
-            return;
-        }
-        if (color_write_all() && blend_enabled_ && !alpha_test_enabled_ && standard_blend()) {
-            const auto rgba = (alpha_ << 24) | rgb_;
-            if (t == top)
-                glmodern::gl_gpu_box(l, t, r - l, 1, rgba);
-            if (b - 1 == bottom - 1 && b - 1 != top)
-                glmodern::gl_gpu_box(l, b - 1, r - l, 1, rgba);
-            const int inner_t = (t == top) ? t + 1 : t;
-            const int inner_b = (b - 1 == bottom - 1) ? b - 1 : b;
-            if (inner_t < inner_b) {
-                if (l == left)
-                    glmodern::gl_gpu_box(l, inner_t, 1, inner_b - inner_t, rgba);
-                if (r - 1 == right - 1 && r - 1 != left)
-                    glmodern::gl_gpu_box(r - 1, inner_t, 1, inner_b - inner_t, rgba);
-            }
-            return;
-        }
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        if (!outline) {
-            gx2::gx2_gpu_box(l, t, r - l, b - t, (alpha_ << 24) | rgb_);
-            return;
-        }
-        if (color_write_all() && blend_enabled_ && !alpha_test_enabled_ && standard_blend()) {
-            const auto rgba = (alpha_ << 24) | rgb_;
-            if (t == top)
-                gx2::gx2_gpu_box(l, t, r - l, 1, rgba);
-            if (b - 1 == bottom - 1 && b - 1 != top)
-                gx2::gx2_gpu_box(l, b - 1, r - l, 1, rgba);
-            const int inner_t = (t == top) ? t + 1 : t;
-            const int inner_b = (b - 1 == bottom - 1) ? b - 1 : b;
-            if (inner_t < inner_b) {
-                if (l == left)
-                    gx2::gx2_gpu_box(l, inner_t, 1, inner_b - inner_t, rgba);
-                if (r - 1 == right - 1 && r - 1 != left)
-                    gx2::gx2_gpu_box(r - 1, inner_t, 1, inner_b - inner_t, rgba);
-            }
-            return;
-        }
-    }
-#endif
+}
     const auto span = [&](int y, int first, int last) {
         const auto rgba = (alpha_ << 24) | rgb_;
         if (!color_write_all() || !blend_enabled_ || alpha_test_enabled_ || !standard_blend()) {
@@ -2778,27 +2223,12 @@ void Canvas::rectangle(double x1, double y1, double x2, double y2, bool outline)
                 rgba_pixel_tinted(x, y, rgba, 0xffffff, 1);
             return;
         }
-#if REGML_WII
+if constexpr (gpu::available) {
         if (gpu_) {
-            wii_gpu_box(first, y, last - first, 1, rgba);
+            gpu::box(first, y, last - first, 1, rgba);
             return;
         }
-#elif REGML_DSI
-        if (gpu_) {
-            dsi_gpu_box(first, y, last - first, 1, rgba);
-            return;
-        }
-#elif REGML_GLMODERN
-        if (gpu_) {
-            glmodern::gl_gpu_box(first, y, last - first, 1, rgba);
-            return;
-        }
-#elif REGML_GX2
-        if (gpu_) {
-            gx2::gx2_gpu_box(first, y, last - first, 1, rgba);
-            return;
-        }
-#endif
+}
         mark_dsi_cache_dirty();
         auto *row = pixels_.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width_);
         if (alpha_ == 255) {
@@ -2856,27 +2286,12 @@ void Canvas::circle(double x, double y, double radius, bool outline) {
     // the canvas and use hypot below so the distance test cannot overflow.
     if (x + radius < 0 || x - radius > width_ || y + radius < 0 || y - radius > height_)
         return;
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_) {
-        wii_gpu_circle(x, y, radius, outline, (alpha_ << 24) | rgb_);
+        gpu::circle(x, y, radius, outline, (alpha_ << 24) | rgb_);
         return;
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_circle(x, y, radius, outline, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_circle(x, y, radius, outline, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_circle(x, y, radius, outline, (alpha_ << 24) | rgb_);
-        return;
-    }
-#endif
+}
     const int left = static_cast<int>(std::clamp(std::floor(x - radius), 0.0, static_cast<double>(width_)));
     const int right =
         static_cast<int>(std::clamp(std::ceil(x + radius + 1), 0.0, static_cast<double>(width_)));
@@ -3300,27 +2715,12 @@ void Canvas::triangle(double x1, double y1, double x2, double y2, double x3, dou
         line(x3, y3, x1, y1);
         return;
     }
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_) {
-        wii_gpu_triangle(x1, y1, x2, y2, x3, y3, (alpha_ << 24) | rgb_);
+        gpu::triangle(x1, y1, x2, y2, x3, y3, (alpha_ << 24) | rgb_);
         return;
     }
-#elif REGML_DSI
-    if (gpu_) {
-        dsi_gpu_triangle(x1, y1, x2, y2, x3, y3, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_GLMODERN
-    if (gpu_) {
-        glmodern::gl_gpu_triangle(x1, y1, x2, y2, x3, y3, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_GX2
-    if (gpu_) {
-        gx2::gx2_gpu_triangle(x1, y1, x2, y2, x3, y3, (alpha_ << 24) | rgb_);
-        return;
-    }
-#endif
+}
     const double area = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1);
     if (std::fabs(area) < 1e-12)
         return;
@@ -3466,19 +2866,10 @@ void Canvas::debug_text_overlay(std::span<const std::string_view> lines) {
         width_ - 4,
         8 + static_cast<int>(std::min<std::size_t>(longest, static_cast<std::size_t>(max_columns))) * 6);
     const int panel_height = 8 + static_cast<int>(visible_lines) * 9;
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_)
-        wii_gpu_box_batch_begin();
-#elif REGML_DSI
-    if (gpu_)
-        dsi_gpu_box_batch_begin();
-#elif REGML_GLMODERN
-    if (gpu_)
-        glmodern::gl_gpu_box_batch_begin();
-#elif REGML_GX2
-    if (gpu_)
-        gx2::gx2_gpu_box_batch_begin();
-#endif
+        gpu::box_batch_begin();
+}
     font_scale_ = 1;
     rgb_ = 0x000000;
     alpha_ = 204;
@@ -3492,19 +2883,10 @@ void Canvas::debug_text_overlay(std::span<const std::string_view> lines) {
     rgb_ = saved_rgb;
     alpha_ = saved_alpha;
     font_scale_ = saved_font_scale;
-#if REGML_WII
+if constexpr (gpu::available) {
     if (gpu_)
-        wii_gpu_box_batch_end();
-#elif REGML_DSI
-    if (gpu_)
-        dsi_gpu_box_batch_end();
-#elif REGML_GLMODERN
-    if (gpu_)
-        glmodern::gl_gpu_box_batch_end();
-#elif REGML_GX2
-    if (gpu_)
-        gx2::gx2_gpu_box_batch_end();
-#endif
+        gpu::box_batch_end();
+}
 }
 std::uint64_t Canvas::hash() const noexcept {
     std::uint64_t value = 14695981039346656037ULL;
@@ -3525,27 +2907,12 @@ std::uint64_t Canvas::hash() const noexcept {
         if (readback_succeeded) {
             source = readback_scratch_;
         } else {
-#if REGML_WII
-            for (int y = 0; y < height_; ++y)
-                for (int x = 0; x < width_; ++x)
-                    add_pixel(wii_gpu_surface_pixel(gpu_surface_id(), x, y));
-            return value;
-#elif REGML_DSI
-            for (int y = 0; y < height_; ++y)
-                for (int x = 0; x < width_; ++x)
-                    add_pixel(dsi_gpu_surface_pixel(gpu_surface_id(), x, y));
-            return value;
-#elif REGML_GLMODERN
-            for (int y = 0; y < height_; ++y)
-                for (int x = 0; x < width_; ++x)
-                    add_pixel(glmodern::gl_gpu_pixel(x, y));
-            return value;
-#elif REGML_GX2
-            for (int y = 0; y < height_; ++y)
-                for (int x = 0; x < width_; ++x)
-                    add_pixel(gx2::gx2_gpu_pixel(x, y));
-            return value;
-#endif
+            if constexpr (gpu::available) {
+                for (int y = 0; y < height_; ++y)
+                    for (int x = 0; x < width_; ++x)
+                        add_pixel(gpu::surface_pixel(gpu_surface_id(), x, y));
+                return value;
+            }
         }
     }
     for (auto pixel : source)

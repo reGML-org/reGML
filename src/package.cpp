@@ -1,5 +1,6 @@
 #include "package.hpp"
 #include "bit_cast.hpp"
+#include "platform_config.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -221,7 +222,7 @@ std::size_t Package::list_count(const Chunk &c, LoadLimits limits) const {
 void Package::parse_strings(const Chunk &c, LoadLimits limits) {
     const auto count = list_count(c, limits);
     const auto records_start = c.data_offset + 4 + 4 * count;
-#if REGML_WII || REGML_LOW_MEMORY
+    if constexpr (platform::kStreamStrings) {
     if (bytes_.empty()) {
         if (count == 0)
             return;
@@ -326,7 +327,7 @@ void Package::parse_strings(const Chunk &c, LoadLimits limits) {
         }
         return;
     }
-#endif
+    }
     std::vector<std::uint8_t> file_chunk;
     std::span<const std::uint8_t> chunk_bytes;
     if (bytes_.empty()) {

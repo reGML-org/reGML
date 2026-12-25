@@ -1,4 +1,5 @@
 #include "play.hpp"
+#include "gpu_backend.hpp"
 #if REGML_WII
 #include "audio/wii/output.hpp"
 #elif REGML_DSI
@@ -1066,10 +1067,8 @@ class AudioDevice {
         want.format = AUDIO_F32SYS;
         want.channels = 2;
         want.samples = 1024;
-#if !REGML_WII
         want.callback = &AudioDevice::callback;
         want.userdata = this;
-#endif
         device_ = SDL_OpenAudioDevice(nullptr, 0, &want, &got, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
         if (!device_)
             throw Error(ErrorKind::io, std::string("audio device: ") + SDL_GetError());
@@ -1086,18 +1085,7 @@ class AudioDevice {
         playback_rate_ = speed * 48000.0 / obtained_frequency_;
         SDL_UnlockAudioDevice(device_);
     }
-    void pump() {
-#if REGML_WII
-        constexpr std::size_t block_samples = 2048;
-        constexpr std::size_t queued_bytes = 8192 * 2 * sizeof(float);
-        while (SDL_GetQueuedAudioSize(device_) < queued_bytes) {
-            session_.mix_audio(audio_buffer_, playback_rate_);
-            sdl_ok(SDL_QueueAudio(device_, audio_buffer_.data(),
-                                  static_cast<Uint32>(block_samples * sizeof(float))),
-                   "audio queue");
-        }
-#endif
-    }
+    void pump() {}
 
   private:
     static void callback(void *context, Uint8 *stream, int length) noexcept {
@@ -1113,9 +1101,6 @@ class AudioDevice {
     double playback_rate_ = 1;
     int obtained_frequency_ = 48000;
     SDL_AudioDeviceID device_ = 0;
-#if REGML_WII
-    std::array<float, 2048> audio_buffer_{};
-#endif
 #endif
 };
 #endif
@@ -1398,13 +1383,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                     std::fflush(stdout);
                 }
 #endif
-#if REGML_GLMODERN
-                regml::glmodern::gl_gpu_set_frame_number(session.frames());
-#elif REGML_GX2
-                regml::gx2::gx2_gpu_set_frame_number(session.frames());
-#elif REGML_DSI
-                regml::dsi_gpu_set_frame_number(session.frames());
-#endif
+                regml::gpu::set_frame_number(session.frames());
 #if REGML_DSI
                 const std::uint16_t dsi_p0 = TIMER0_DATA;
 #endif

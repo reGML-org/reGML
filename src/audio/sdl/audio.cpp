@@ -1,5 +1,6 @@
 #include "audio.hpp"
 #include "bit_cast.hpp"
+#include "platform_config.hpp"
 #if REGML_DSI
 #include <cstdio>
 #endif
@@ -713,11 +714,7 @@ std::unique_ptr<GameAudio::Clip> GameAudio::decode(std::vector<std::uint8_t> own
         auto total = ov_pcm_total(&file, -1);
         if (total <= 0 || total > 100'000'000 / channels)
             throw Error(ErrorKind::unsupported, "Ogg duration exceeds clip limit");
-#if REGML_WII
-        constexpr std::uint64_t decoded_audio_limit = 128 * 1024;
-#else
-        constexpr std::uint64_t decoded_audio_limit = 1024 * 1024;
-#endif
+        constexpr std::uint64_t decoded_audio_limit = platform::kDecodedAudioLimitBytes;
         if (static_cast<std::uint64_t>(total) * static_cast<unsigned>(channels) * sizeof(float) >
             decoded_audio_limit) {
             auto clip = std::make_unique<Clip>();

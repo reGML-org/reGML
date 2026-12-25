@@ -1,5 +1,6 @@
 #pragma once
 #include "canvas.hpp"
+#include "platform_config.hpp"
 #include "package.hpp"
 #include <array>
 #include <bitset>
@@ -288,25 +289,8 @@ class GameAssets {
     std::filesystem::path dsi_texpack_path_;
     std::vector<DsiTexpackPage> dsi_texpack_pages_;
     std::vector<DsiTexpackRect> dsi_texpack_rects_;
-#if REGML_WII
-    static constexpr std::size_t page_cache_limit_ = 2ULL * 1024 * 1024;
-    static constexpr std::size_t region_cache_limit_ = 512ULL * 1024;
-#elif REGML_DSI
-    static constexpr std::size_t page_cache_limit_ = 256ULL * 1024;
-    static constexpr std::size_t region_cache_limit_ = 64ULL * 1024;
-#elif REGML_WIIU
-    // Wii U has enough memory to retain large decoded texture pages. A tiny
-    // low-memory cache repeatedly inflates the same font atlas once per glyph
-    // during transformed text draws, stalling transitions for seconds.
-    static constexpr std::size_t page_cache_limit_ = 96ULL * 1024 * 1024;
-    static constexpr std::size_t region_cache_limit_ = 16ULL * 1024 * 1024;
-#elif REGML_LOW_MEMORY
-    static constexpr std::size_t page_cache_limit_ = 2ULL * 1024 * 1024;
-    static constexpr std::size_t region_cache_limit_ = 512ULL * 1024;
-#else
-    static constexpr std::size_t page_cache_limit_ = 0;
-    static constexpr std::size_t region_cache_limit_ = 0;
-#endif
+    static constexpr std::size_t page_cache_limit_ = platform::kPageCacheLimitBytes;
+    static constexpr std::size_t region_cache_limit_ = platform::kRegionCacheLimitBytes;
     std::size_t page_cache_bytes_ = 0, page_cache_clock_ = 0;
     std::vector<std::uint32_t> page_buffer_;
     mutable std::vector<std::uint32_t> dsi_sub_pixels_;

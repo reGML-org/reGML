@@ -2782,9 +2782,8 @@ void GameAssets::blit(Canvas &canvas,
         return;
     int source_x = 0, source_y = 0;
     const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
-#if REGML_WII || REGML_GLMODERN || REGML_GX2
-    if (canvas.gpu_target()) {
 #if REGML_WII || REGML_DSI || REGML_GLMODERN || REGML_GX2
+    if (canvas.gpu_target()) {
         const double w = r.tw * sx, h = r.th * sy;
         const double cw = canvas.width(), ch = canvas.height();
         if (angle == 0) {
@@ -2804,7 +2803,6 @@ void GameAssets::blit(Canvas &canvas,
                 *std::min_element(yy, yy + 4) >= ch)
                 return;
         }
-#endif
         const auto key = image_cache_key(r);
 #if REGML_WII
         if (wii_gpu_cached_image(r.w, r.h, x, y, r.tw * sx, r.th * sy, angle, tint, alpha, key))

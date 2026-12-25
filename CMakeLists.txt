@@ -76,8 +76,10 @@ if(REGML_WII OR REGML_DSI)
 elseif(REGML_WIIU)
     set(REGML_SDL2 ON CACHE BOOL "Enable SDL2 windowed frontend" FORCE)
 endif()
-if(REGML_DSI)
+if(REGML_DSI OR REGML_WII OR REGML_WIIU)
     set(REGML_GLMODERN OFF CACHE BOOL "Build modern OpenGL 3.3 renderer" FORCE)
+endif()
+if(REGML_DSI)
     set(BUILD_TESTING OFF CACHE BOOL "Build the testing tree." FORCE)
 endif()
 
@@ -174,17 +176,18 @@ endif()
 file(GLOB REGML_ENGINE_SOURCES
     CONFIGURE_DEPENDS
     "src/*.cpp"
-    "src/platform/sdl/*.cpp"
-    "src/platform/wii/*.cpp"
-    "src/platform/dsi/*.cpp"
     "src/rendersoftware/*.cpp"
     "src/video/*.cpp"
-    "src/glmodern/*.cpp"
+    "src/audio/sdl/*.cpp"
 )
-file(GLOB REGML_AUDIO_SOURCES CONFIGURE_DEPENDS "src/audio/sdl/*.cpp")
-list(APPEND REGML_ENGINE_SOURCES ${REGML_AUDIO_SOURCES})
+if(NOT REGML_ANDROID)
+    list(APPEND REGML_ENGINE_SOURCES "src/platform/sdl/sdl.cpp")
+endif()
+if(REGML_GLMODERN)
+    file(GLOB REGML_GLMODERN_SOURCES CONFIGURE_DEPENDS "src/glmodern/*.cpp")
+    list(APPEND REGML_ENGINE_SOURCES ${REGML_GLMODERN_SOURCES})
+endif()
 if(REGML_ANDROID)
-    list(FILTER REGML_ENGINE_SOURCES EXCLUDE REGEX "/platform/sdl/sdl\\.cpp$")
     list(APPEND REGML_ENGINE_SOURCES
         "src/audio/miniaudio/output.cpp"
         "src/audio/miniaudio/miniaudio_impl.cpp"
@@ -205,10 +208,12 @@ if(REGML_OPENAL)
     list(APPEND REGML_ENGINE_SOURCES "src/audio/openal/output.cpp")
 endif()
 if(REGML_WII)
-    list(APPEND REGML_ENGINE_SOURCES "src/audio/wii/output.cpp")
+    file(GLOB REGML_WII_SOURCES CONFIGURE_DEPENDS "src/platform/wii/*.cpp")
+    list(APPEND REGML_ENGINE_SOURCES ${REGML_WII_SOURCES} "src/audio/wii/output.cpp")
 endif()
 if(REGML_DSI)
-    list(APPEND REGML_ENGINE_SOURCES "src/audio/dsi/output.cpp")
+    file(GLOB REGML_DSI_SOURCES CONFIGURE_DEPENDS "src/platform/dsi/*.cpp")
+    list(APPEND REGML_ENGINE_SOURCES ${REGML_DSI_SOURCES} "src/audio/dsi/output.cpp")
 endif()
 list(FILTER REGML_ENGINE_SOURCES EXCLUDE REGEX "/main\\.cpp$")
 
@@ -260,11 +265,8 @@ target_compile_definitions(${REGML_TARGET} PUBLIC
     REGML_LOW_MEMORY=$<BOOL:${REGML_LOW_MEMORY}>
     REGML_WITH_FFMPEG=$<BOOL:${REGML_FFMPEG_AVAILABLE}>
 )
-if(REGML_GLMODERN AND NOT REGML_WIIU)
+if(REGML_GLMODERN)
     target_compile_definitions(${REGML_TARGET} PUBLIC REGML_GLMODERN=1)
-    if(TARGET regml_engine)
-        target_compile_definitions(regml_engine PUBLIC REGML_GLMODERN=1)
-    endif()
 endif()
 
 target_include_directories(${REGML_TARGET} PUBLIC
@@ -352,11 +354,7 @@ elseif(REGML_WII)
 elseif(REGML_DSI)
     add_executable(regml src/platform/dsi/main.cpp)
 else()
-    if(REGML_WEB)
-        add_executable(regml src/main.cpp)
-    else()
-        add_executable(regml src/main.cpp)
-    endif()
+    add_executable(regml src/main.cpp)
 endif()
 if(NOT REGML_ANDROID)
     target_link_libraries(regml PRIVATE regml_engine)
@@ -390,7 +388,6 @@ endif()
 
 if(REGML_WII)
     target_compile_definitions(regml_engine PUBLIC REGML_WII=1)
-    target_compile_definitions(regml PRIVATE REGML_WII=1)
     target_link_libraries(regml PRIVATE fat)
     target_compile_options(regml_engine PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-flto>)
     target_compile_options(regml PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-flto>)
@@ -401,8 +398,7 @@ if(REGML_WII)
 endif()
 
 if(REGML_DSI)
-    target_compile_definitions(regml_engine PUBLIC REGML_DSI=1 REGML_GLMODERN=0)
-    target_compile_definitions(regml PRIVATE REGML_DSI=1)
+    target_compile_definitions(regml_engine PUBLIC REGML_DSI=1)
     target_link_libraries(regml PRIVATE fat)
     # These translation units are module-level asm with no C++ references; LTO drops
     # that asm from the objects. Compile them as ordinary objects and anchor one symbol

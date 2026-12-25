@@ -25,7 +25,7 @@
 namespace regml::gx2 {
 namespace {
 
-constexpr std::size_t TEXTURE_CACHE_BUDGET_BYTES = 96u * 1024u * 1024u;
+constexpr std::size_t TEXTURE_CACHE_BUDGET_BYTES = 192u * 1024u * 1024u;
 constexpr int CIRCLE_SEGMENTS = 32;
 constexpr double PI = 3.14159265358979323846;
 
@@ -286,6 +286,7 @@ void evict_texture_cache_to_fit(std::size_t incoming_bytes) {
         return;
     }
     flush_for_texture_mutation();
+    GX2DrawDone();
     while (!s_texture_cache.empty() &&
            (s_cache_bytes > TEXTURE_CACHE_BUDGET_BYTES ||
             incoming_bytes > TEXTURE_CACHE_BUDGET_BYTES - s_cache_bytes)) {
@@ -992,6 +993,8 @@ void gx2_gpu_surface_destroy(std::uint32_t surface_id) {
     if (it == s_surfaces.end()) return;
     if (s_bound_surface_id == surface_id) {
         gx2_gpu_surface_bind(0, s_main_width, s_main_height);
+    } else {
+        gx2_gpu_flush();
     }
     s_batcher.forget_texture(&it->second->texture);
     s_retired_surfaces.push_back(std::move(it->second));
@@ -1058,22 +1061,30 @@ void gx2_gpu_surface_bind(std::uint32_t surface_id, int width, int height) {
 
 void gx2_gpu_surface_clear(std::uint32_t argb) {
     if (!ensure_initialized()) return;
-    GX2ColorBuffer *cb = nullptr;
+    int clear_w = s_viewport_width;
+    int clear_h = s_viewport_height;
     if (s_bound_surface_id != 0) {
         auto it = s_surfaces.find(s_bound_surface_id);
         if (it == s_surfaces.end()) return;
-        cb = &it->second->color_buffer;
-    } else if (s_in_render) {
-        cb = WHBGfxGetTVColourBuffer();
+        clear_w = it->second->width;
+        clear_h = it->second->height;
+    } else if (!s_in_render) {
+        return;
     }
-    if (!cb) return;
-    gx2_gpu_flush();
-    const float a = static_cast<float>((argb >> 24) & 0xffu) * (1.0f / 255.0f);
-    const float r = static_cast<float>((argb >> 16) & 0xffu) * (1.0f / 255.0f);
-    const float g = static_cast<float>((argb >> 8) & 0xffu) * (1.0f / 255.0f);
-    const float b = static_cast<float>(argb & 0xffu) * (1.0f / 255.0f);
-    GX2ClearColor(cb, r, g, b, a);
-    GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
+
+    ensure_batch_started();
+    const bool prev_blend = s_batcher.blend_enabled();
+    const bool prev_alpha_test = s_batcher.alpha_test_enabled();
+    const float prev_alpha_ref = s_batcher.alpha_test_ref();
+    s_batcher.set_blend_enable(false);
+    s_batcher.set_alpha_test(false, 0.0f);
+    const std::uint32_t rgba = ((argb & 0x00ffffffu) << 8) | ((argb >> 24) & 0xffu);
+    s_batcher.draw_quad(nullptr, 0.0f, 0.0f,
+                        static_cast<float>(clear_w),
+                        static_cast<float>(clear_h),
+                        0.0f, 0.0f, 0.0f, 0.0f, rgba, 0.0f);
+    s_batcher.set_alpha_test(prev_alpha_test, prev_alpha_ref);
+    s_batcher.set_blend_enable(prev_blend);
     mark_draw_dirty();
 }
 

@@ -1341,6 +1341,9 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
         std::size_t dsi_over_budget = 0;
         std::size_t dsi_prev_evicts = 0;
         std::size_t dsi_window_frames = 0;
+        std::size_t dsi_room_spikes = 0;
+        std::uint32_t dsi_win_dec = 0, dsi_win_rel = 0, dsi_win_aot_ok = 0, dsi_win_aot_deopt = 0;
+        std::uint64_t dsi_win_dec_ticks = 0;
 #endif
         while (options.frame_limit == 0 || session.frames() < options.frame_limit) {
             using Clock = std::chrono::steady_clock;
@@ -1369,6 +1372,16 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                     pre_fnum == 59 || pre_fnum == 119 || pre_fnum == 179 || ((pre_fnum + 1) % 300) == 0;
                 if (dsi_prof_this)
                     session.profile_tick(true);
+                extern std::uint32_t g_dsi_dec_cnt, g_dsi_rel_cnt, g_dsi_aot_ok, g_dsi_aot_deopt, g_dsi_aot_state;
+                extern std::uint64_t g_dsi_dec_ticks, g_dsi_dec_last_ticks, g_dsi_lg_ticks, g_dsi_dr_ticks;
+                extern int g_dsi_dec_last_code;
+                const std::uint32_t d_cnt0 = g_dsi_dec_cnt;
+                const std::uint32_t r_cnt0 = g_dsi_rel_cnt;
+                const std::uint32_t a_ok0 = g_dsi_aot_ok;
+                const std::uint32_t a_dp0 = g_dsi_aot_deopt;
+                const std::uint64_t d_tk0 = g_dsi_dec_ticks;
+                g_dsi_lg_ticks = 0;
+                g_dsi_dr_ticks = 0;
                 const std::uint64_t dsi_t0 = regml::dsi_timer_ticks();
 #endif
                 window.tick_game(session, replay.empty() ? nullptr : &replay_keys,
@@ -1393,6 +1406,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                 }
                 if (session.room_name() != dsi_last_room) {
                     dsi_last_room = session.room_name();
+                    dsi_room_spikes = 0;
                     std::printf("Room: %s\n", dsi_last_room.c_str());
                     std::fflush(stdout);
                 }
@@ -1406,6 +1420,31 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                 const std::uint64_t dsi_p1 = regml::dsi_timer_ticks();
                 const std::uint64_t dsi_tk_this = dsi_a0 - dsi_t0;
                 const std::uint64_t dsi_au_this = dsi_t1 - dsi_a0;
+                const std::uint32_t d_cnt = g_dsi_dec_cnt - d_cnt0;
+                const std::uint32_t r_cnt = g_dsi_rel_cnt - r_cnt0;
+                const std::uint32_t a_ok = g_dsi_aot_ok - a_ok0;
+                const std::uint32_t a_dp = g_dsi_aot_deopt - a_dp0;
+                const std::uint64_t d_tk = g_dsi_dec_ticks - d_tk0;
+                dsi_win_dec += d_cnt;
+                dsi_win_rel += r_cnt;
+                dsi_win_aot_ok += a_ok;
+                dsi_win_aot_deopt += a_dp;
+                dsi_win_dec_ticks += d_tk;
+                if (dsi_tk_this > 1094u && dsi_room_spikes < 0) {
+                    constexpr double kTkMs = 1000.0 / (static_cast<double>(BUS_CLOCK) / 1024.0);
+                    ++dsi_room_spikes;
+                    std::printf("SP f=%zu tk=%.0f lg=%.0f dr=%.0f dc=%u/%.0f(%d) a=%u/%u\n",
+                                session.frames(),
+                                static_cast<double>(dsi_tk_this) * kTkMs,
+                                static_cast<double>(g_dsi_lg_ticks) * kTkMs,
+                                static_cast<double>(g_dsi_dr_ticks) * kTkMs,
+                                static_cast<unsigned>(d_cnt),
+                                static_cast<double>(d_tk) * kTkMs,
+                                d_cnt ? g_dsi_dec_last_code : -1,
+                                static_cast<unsigned>(a_ok),
+                                static_cast<unsigned>(a_dp));
+                    std::fflush(stdout);
+                }
                 if (dsi_tk_this > dsi_max_tk)
                     dsi_max_tk = dsi_tk_this;
                 if (dsi_tk_this + dsi_au_this > 1094u) // > ~33.4 ms (misses 30 fps VBlank)
@@ -1441,6 +1480,14 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                     std::printf(" d=%zu tx=%.1f sp=%.1f tv=%.1f h=%d:%.1f(%zu)\n",
                                 draw_calls, tp.draw_text_builtin_ms, tp.draw_image_builtin_ms, tp.draw_tile_ms,
                                 tp.hottest_draw_code, tp.hottest_draw_ms, tp.hottest_draw_insns);
+                    extern char g_dsi_aot_load_status[24];
+                    std::printf(" dc=%u/%.0fms a=%u/%u/%u %s\n",
+                                static_cast<unsigned>(dsi_win_dec),
+                                static_cast<double>(dsi_win_dec_ticks) * (1000.0 / kTimerHz),
+                                static_cast<unsigned>(dsi_win_aot_ok),
+                                static_cast<unsigned>(dsi_win_aot_deopt),
+                                static_cast<unsigned>(g_dsi_aot_state),
+                                g_dsi_aot_load_status);
                     std::fflush(stdout);
                     dsi_tick_accum = 0;
                     dsi_audio_accum = 0;
@@ -1448,6 +1495,11 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                     dsi_max_tk = 0;
                     dsi_over_budget = 0;
                     dsi_window_frames = 0;
+                    dsi_win_dec = 0;
+                    dsi_win_rel = 0;
+                    dsi_win_aot_ok = 0;
+                    dsi_win_aot_deopt = 0;
+                    dsi_win_dec_ticks = 0;
                 }
 #endif
                 present_end = profile.enabled() ? Clock::now() : Clock::time_point{};

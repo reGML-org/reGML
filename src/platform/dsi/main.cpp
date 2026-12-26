@@ -1,4 +1,5 @@
 #include "lookup.hpp"
+#include "platform/dsi/aot.hpp"
 #include "platform/dsi/gpu.hpp"
 #include "play.hpp"
 #include <cctype>
@@ -137,11 +138,14 @@ int main(int argc, char **argv) {
         std::filesystem::path package = "/reGML/data.win";
         std::string start_room;
         bool package_given = false;
+        bool no_aot = false;
         for (int i = 1; i < argc; ++i) {
             if (!argv[i] || argv[i][0] == '\0') {
                 continue;
             }
-            if (std::strcmp(argv[i], "--start-room") == 0 && i + 1 < argc && argv[i + 1]) {
+            if (std::strcmp(argv[i], "--no-aot") == 0) {
+                no_aot = true;
+            } else if (std::strcmp(argv[i], "--start-room") == 0 && i + 1 < argc && argv[i + 1]) {
                 start_room = argv[++i];
             } else if (std::strncmp(argv[i], "--start-room=", 13) == 0) {
                 start_room = argv[i] + 13;
@@ -162,6 +166,8 @@ int main(int argc, char **argv) {
 
         regml::PlayOptions options;
         options.start_room = start_room;
+        options.no_aot = no_aot;
+        regml::dsi_aot_set_enabled(!no_aot);
         const std::string pkg_str = package.string();
         if (pkg_str.rfind("sd:", 0) == 0 || std::filesystem::exists("sd:/")) {
             options.save_directory = "sd:/reGML/saves";

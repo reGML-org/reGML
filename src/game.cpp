@@ -28,6 +28,7 @@
 #include "platform/wii/host.hpp"
 #endif
 #if REGML_DSI
+#include "platform/dsi/aot.hpp"
 #include "platform/dsi/gpu.hpp"
 #include <nds.h>
 namespace regml {
@@ -964,6 +965,39 @@ Matrix4 multiply_matrix(const Matrix4 &first, const Matrix4 &second) {
                 result[column * 4 + row] += second[inner * 4 + row] * first[column * 4 + inner];
     return result;
 }
+#if REGML_DSI
+struct DsiVariableCacheEntry {
+    VariableStore *store = nullptr;
+    Value *value = nullptr;
+    std::uint32_t symbol = Instruction::no_symbol;
+    std::uint32_t generation = 0;
+    std::uint32_t engine_size = 0;
+    std::uint32_t store_generation = 0;
+};
+struct DsiFlatCacheEntry {
+    Value *value = nullptr;
+    std::uint32_t symbol = Instruction::no_symbol;
+    std::int32_t index = 0;
+    std::uint32_t engine_size = 0;
+};
+static_assert(sizeof(DsiVariableCacheEntry) == 24);
+static_assert(sizeof(DsiFlatCacheEntry) == 16);
+static_assert(sizeof(Value) == 8);
+
+static constexpr std::size_t kDsiMaxLocalSlots = 128;
+static constexpr std::size_t kDsiLocalSlotWords = (kDsiMaxLocalSlots + 63) / 64;
+static constexpr std::size_t kDsiVarCacheSize = 256;
+static constexpr std::size_t kDsiFlatCacheSize = 32;
+static constexpr std::size_t kDsiBranchCacheSize = 32;
+
+// Zero-wait-state DTCM backing storage for depth-0 (vm_scratch[0]).
+// Added .dtcm.bss bytes: 1024 (local_slots) + 16 (present) + 3072 (var_cache) + 512 (flat_cache) = 4624 B.
+// Raw byte arrays avoid non-zero static initializers/constructors and stay strictly in .dtcm.bss.
+[[gnu::section(".dtcm.bss")]] alignas(Value) unsigned char dsi_dtcm_local_slots_storage[kDsiMaxLocalSlots * sizeof(Value)];
+[[gnu::section(".dtcm.bss")]] alignas(8) std::uint64_t dsi_dtcm_local_slot_present[kDsiLocalSlotWords];
+[[gnu::section(".dtcm.bss")]] alignas(DsiVariableCacheEntry) unsigned char dsi_dtcm_variable_cache_storage[kDsiVarCacheSize * sizeof(DsiVariableCacheEntry)];
+[[gnu::section(".dtcm.bss")]] alignas(DsiFlatCacheEntry) unsigned char dsi_dtcm_flat_cache_storage[kDsiFlatCacheSize * sizeof(DsiFlatCacheEntry)];
+#endif
 } // namespace
 struct GameSession::Impl {
 #if REGML_DSI
@@ -1661,6 +1695,32 @@ struct GameSession::Impl {
     std::vector<std::int16_t> code_to_exec_meta_;
     std::size_t exec_meta_seq = 0;
 
+#if REGML_DSI
+    static void release_exec_meta_buffers(ProgramExecMeta &meta) noexcept {
+        std::vector<DataType>{}.swap(meta.stack_types);
+        std::vector<std::uint32_t>{}.swap(meta.branch_targets);
+        std::vector<ProgramExecMeta::WarmVariable>{}.swap(meta.warm_vars);
+        std::vector<std::uint16_t>{}.swap(meta.local_slots);
+        std::vector<ProgramExecMeta::SuperOp>{}.swap(meta.super_ops);
+        std::vector<ProgramExecMeta::StrChainSkip>{}.swap(meta.str_chains);
+    }
+    void evict_program_exec_meta() noexcept {
+        for (auto &meta : program_exec_meta) {
+            if (meta.pins != 0)
+                continue;
+            if (meta.code >= 0 && static_cast<std::size_t>(meta.code) < code_to_exec_meta_.size())
+                code_to_exec_meta_[static_cast<std::size_t>(meta.code)] = -1;
+            meta.code = -1;
+            meta.instruction_count = 0;
+            meta.last_used_frame = 0;
+            meta.local_slot_count = 0;
+            meta.needs_argument_map = false;
+            meta.needs_stack_types = false;
+            release_exec_meta_buffers(meta);
+        }
+    }
+#endif
+
     [[nodiscard]] static DataType compute_stack_type(const Instruction &ins) noexcept {
         const auto opcode = ins.opcode();
         if (opcode == Opcode::call || opcode == Opcode::call_v || opcode == Opcode::extended)
@@ -1748,6 +1808,14 @@ struct GameSession::Impl {
         code_to_exec_meta_[ucode] = static_cast<std::int16_t>(lru_idx);
         meta.instruction_count = n;
         meta.last_used_frame = ++exec_meta_seq;
+#if REGML_DSI
+        if (meta.super_ops.capacity() > n * 2 || meta.super_ops.capacity() > n + 256)
+            release_exec_meta_buffers(meta);
+        else if (meta.str_chains.capacity() > 8)
+            std::vector<ProgramExecMeta::StrChainSkip>{}.swap(meta.str_chains);
+        if (meta.warm_vars.capacity() != 0)
+            std::vector<ProgramExecMeta::WarmVariable>{}.swap(meta.warm_vars);
+#endif
         meta.stack_types.resize(n);
         meta.branch_targets.assign(n, std::numeric_limits<std::uint32_t>::max());
         meta.warm_vars.clear();
@@ -1854,7 +1922,7 @@ struct GameSession::Impl {
                 find_local_slot(name) != ProgramExecMeta::kNoLocalSlot;
             if (already_slotted)
                 continue;
-            if (local_slots_by_name.size() >= 256) {
+            if (local_slots_by_name.size() >= VmScratch::kMaxLocalSlots) {
                 if (argument_name)
                     meta.needs_argument_map = true;
                 continue;
@@ -2191,6 +2259,9 @@ struct GameSession::Impl {
     std::array<OtherEventCacheEntry, 32> other_event_cache_{};
     int hottest_draw_code = -1;
     double hottest_draw_ms = 0;
+#if REGML_DSI
+    DsiAotRuntime dsi_aot;
+#endif
     std::size_t hottest_draw_insns = 0;
     std::uint32_t shared_cache_generation = 0x80000001U;
     std::uint32_t store_death_epoch = 1;
@@ -2200,6 +2271,18 @@ struct GameSession::Impl {
     }
     struct VmScratch {
         VariableStore locals;
+#if REGML_DSI
+        using VariableCacheEntry = DsiVariableCacheEntry;
+        using FlatCacheEntry = DsiFlatCacheEntry;
+        static constexpr std::size_t kMaxLocalSlots = kDsiMaxLocalSlots;
+        static constexpr std::size_t kLocalSlotWords = kDsiLocalSlotWords;
+        static constexpr std::size_t kVarCacheSize = kDsiVarCacheSize;
+        static constexpr std::size_t kVarCacheMask = kVarCacheSize - 1U;
+        static constexpr std::size_t kFlatCacheSize = kDsiFlatCacheSize;
+        static constexpr std::size_t kFlatCacheMask = kFlatCacheSize - 1U;
+        static constexpr std::size_t kBranchCacheSize = kDsiBranchCacheSize;
+        static constexpr std::size_t kBranchCacheMask = kBranchCacheSize - 1U;
+#else
         struct VariableCacheEntry {
             VariableStore *store = nullptr;
             Value *value = nullptr;
@@ -2208,6 +2291,21 @@ struct GameSession::Impl {
             std::uint32_t engine_size = 0;
             std::uint32_t store_generation = 0;
         };
+        struct FlatCacheEntry {
+            Value *value = nullptr;
+            std::uint32_t symbol = Instruction::no_symbol;
+            std::int32_t index = 0;
+            std::uint32_t engine_size = 0;
+        };
+        static constexpr std::size_t kMaxLocalSlots = 256;
+        static constexpr std::size_t kLocalSlotWords = (kMaxLocalSlots + 63) / 64;
+        static constexpr std::size_t kVarCacheSize = 256;
+        static constexpr std::size_t kVarCacheMask = kVarCacheSize - 1U;
+        static constexpr std::size_t kFlatCacheSize = 128;
+        static constexpr std::size_t kFlatCacheMask = kFlatCacheSize - 1U;
+        static constexpr std::size_t kBranchCacheSize = 64;
+        static constexpr std::size_t kBranchCacheMask = kBranchCacheSize - 1U;
+#endif
         struct BranchCacheEntry {
             std::uint32_t offset = std::numeric_limits<std::uint32_t>::max();
             std::uint32_t instruction_index = 0;
@@ -2216,19 +2314,55 @@ struct GameSession::Impl {
         std::size_t call_argument_count = 0;
         std::vector<InstancePtr> targets;
         std::vector<DataType> stack_types;
-        static constexpr std::size_t kMaxLocalSlots = 256;
+#if REGML_DSI
+        Value *local_slots = nullptr;
+        std::uint64_t *local_slot_present = nullptr;
+        VariableCacheEntry *variable_cache = nullptr;
+        FlatCacheEntry *flat_cache = nullptr;
+        std::unique_ptr<Value[]> owned_local_slots;
+        std::unique_ptr<std::uint64_t[]> owned_local_slot_present;
+        std::unique_ptr<VariableCacheEntry[]> owned_variable_cache;
+        std::unique_ptr<FlatCacheEntry[]> owned_flat_cache;
+        bool dtcm_backed = false;
+        void bind_dtcm() noexcept {
+            dtcm_backed = true;
+            local_slots = reinterpret_cast<Value *>(dsi_dtcm_local_slots_storage);
+            local_slot_present = dsi_dtcm_local_slot_present;
+            variable_cache = reinterpret_cast<VariableCacheEntry *>(dsi_dtcm_variable_cache_storage);
+            flat_cache = reinterpret_cast<FlatCacheEntry *>(dsi_dtcm_flat_cache_storage);
+            for (std::size_t i = 0; i < kMaxLocalSlots; ++i)
+                new (&local_slots[i]) Value();
+            std::fill_n(local_slot_present, kLocalSlotWords, std::uint64_t{0});
+            for (std::size_t i = 0; i < kVarCacheSize; ++i)
+                new (&variable_cache[i]) VariableCacheEntry{};
+            for (std::size_t i = 0; i < kFlatCacheSize; ++i)
+                new (&flat_cache[i]) FlatCacheEntry{};
+        }
+        void allocate_heap() {
+            dtcm_backed = false;
+            owned_local_slots = std::make_unique<Value[]>(kMaxLocalSlots);
+            owned_local_slot_present = std::make_unique<std::uint64_t[]>(kLocalSlotWords);
+            owned_variable_cache = std::make_unique<VariableCacheEntry[]>(kVarCacheSize);
+            owned_flat_cache = std::make_unique<FlatCacheEntry[]>(kFlatCacheSize);
+            local_slots = owned_local_slots.get();
+            local_slot_present = owned_local_slot_present.get();
+            variable_cache = owned_variable_cache.get();
+            flat_cache = owned_flat_cache.get();
+        }
+        ~VmScratch() {
+            if (dtcm_backed && local_slots) {
+                for (std::size_t i = 0; i < kMaxLocalSlots; ++i)
+                    local_slots[i].~Value();
+            }
+        }
+#else
         std::array<Value, kMaxLocalSlots> local_slots{};
-        std::array<std::uint64_t, (kMaxLocalSlots + 63) / 64> local_slot_present{};
+        std::array<std::uint64_t, kLocalSlotWords> local_slot_present{};
+        std::array<VariableCacheEntry, kVarCacheSize> variable_cache{};
+        std::array<FlatCacheEntry, kFlatCacheSize> flat_cache{};
+#endif
         std::size_t local_slot_used = 0;
-        struct FlatCacheEntry {
-            Value *value = nullptr;
-            std::uint32_t symbol = Instruction::no_symbol;
-            std::int32_t index = 0;
-            std::uint32_t engine_size = 0;
-        };
-        std::array<VariableCacheEntry, 256> variable_cache{};
-        std::array<FlatCacheEntry, 128> flat_cache{};
-        std::array<BranchCacheEntry, 64> branch_cache{};
+        std::array<BranchCacheEntry, kBranchCacheSize> branch_cache{};
         std::size_t branch_cache_code = std::numeric_limits<std::size_t>::max();
         std::uint32_t variable_cache_generation = 0;
         std::uint32_t variable_cache_death_epoch = 0;
@@ -2251,10 +2385,61 @@ struct GameSession::Impl {
     };
     std::deque<VmScratch> vm_scratch;
     VmScratch &scratch_at(std::size_t idx) {
-        if (idx >= vm_scratch.size())
-            vm_scratch.resize(idx + 1);
+        while (idx >= vm_scratch.size()) {
+#if REGML_DSI
+            const bool use_dtcm = vm_scratch.empty();
+            auto &s = vm_scratch.emplace_back();
+            if (use_dtcm) {
+                s.bind_dtcm();
+            } else {
+                try {
+                    s.allocate_heap();
+                } catch (...) {
+                    vm_scratch.pop_back();
+                    throw;
+                }
+            }
+#else
+            vm_scratch.emplace_back();
+#endif
+        }
         return vm_scratch[idx];
     }
+#if REGML_DSI
+    void shrink_vm_scratch(std::size_t active_depth) noexcept {
+        for (std::size_t i = active_depth; i < vm_scratch.size(); ++i) {
+            auto &s = vm_scratch[i];
+            if (s.stack.capacity() > 64)
+                std::vector<Value>{}.swap(s.stack);
+            if (s.stack_types.capacity() > 64)
+                std::vector<DataType>{}.swap(s.stack_types);
+            if (s.arguments.capacity() > 32)
+                std::vector<Value>{}.swap(s.arguments);
+            if (s.targets.capacity() > 32)
+                std::vector<InstancePtr>{}.swap(s.targets);
+            if (s.environments.capacity() > 8)
+                std::vector<VmScratch::Environment>{}.swap(s.environments);
+            if (s.locals.empty() && s.locals.bucket_count() > 64) {
+                VariableStore{}.swap(s.locals);
+                if (++s.variable_cache_generation == 0) {
+                    std::fill_n(&s.variable_cache[0], VmScratch::kVarCacheSize,
+                                VmScratch::VariableCacheEntry{});
+                    s.variable_cache_generation = 1;
+                }
+            }
+            s.stream_code = std::numeric_limits<std::size_t>::max();
+            s.stream_window_offset = 0;
+            if (s.stream_window.capacity() != 0)
+                std::vector<std::uint8_t>{}.swap(s.stream_window);
+            if (s.stream_cache.capacity() != 0)
+                std::vector<Instruction>{}.swap(s.stream_cache);
+            if (s.jit_stack.capacity() != 0)
+                std::vector<std::uint64_t>{}.swap(s.jit_stack);
+        }
+        if (active_depth == 0 && vm_scratch.size() > 8)
+            vm_scratch.resize(8);
+    }
+#endif
     std::filesystem::path game_dir, package_path;
     std::optional<std::uint32_t> fixed_seed;
     std::optional<std::filesystem::path> pending_game_change;
@@ -2400,6 +2585,11 @@ struct GameSession::Impl {
           audio(load_stage("audio metadata", [&] { return GameAudio(package, path.parent_path()); })),
           game_dir(path.parent_path()), package_path(path), fixed_seed(seed) {
         gamepad = initial_gamepad;
+#if REGML_DSI
+        if (!gmrt_project && dsi_aot_is_enabled()) {
+            dsi_aot.load(package_path, static_cast<std::uint32_t>(package.size()));
+        }
+#endif
         if (gmrt_project) {
             const auto wad = load_stage("GMRT modules", [&] { return GmrtWad::load(path); });
             gmrt_modules.reserve(wad.modules().size());
@@ -4156,6 +4346,470 @@ struct GameSession::Impl {
         }
         return lookup_engine_var_slow(symbol_id, create);
     }
+#if REGML_DSI
+    struct DsiAotCallEnv {
+        Impl *impl;
+        const Program *program;
+        const ProgramExecMeta *meta;
+        VmScratch *scratch;
+        InstancePtr self_cur;
+        InstancePtr other_cur;
+        int code;
+        std::size_t saved_env_count;
+    };
+
+    [[gnu::noinline, gnu::cold]]
+    static int dsi_aot_get_var_slow(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                    std::uint64_t *out) noexcept {
+        try {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            const auto &ins = e.program->instructions[insn_idx];
+            const auto sym = ins.symbol_id;
+            if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
+                return 0;
+            const auto scope = regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+            VariableStore *store = &e.impl->engine;
+            Instance *inst = nullptr;
+            if (scope == -1 || scope == -6) {
+                if (e.self_cur) { inst = e.self_cur.get(); store = &inst->vars; }
+            } else if (scope == -5) {
+                store = &e.impl->globals;
+            } else if (scope == -2) {
+                if (e.other_cur) { inst = e.other_cur.get(); store = &inst->vars; }
+            } else if (scope == -7) {
+                store = &e.scratch->locals;
+            }
+            Value *found = nullptr;
+            if (store != &e.scratch->locals) {
+                const auto &name = e.impl->linked.variables[sym].name;
+                if (name == "instance_count") {
+                    *out = (std::uint64_t{0xFFF80001u} << 32) |
+                           static_cast<std::uint32_t>(static_cast<std::int32_t>(e.impl->instances.size()));
+                    return 1;
+                }
+                found = e.impl->lookup_or_create_store_var(sym, store, inst, false, inst != nullptr);
+                if (found)
+                    e.scratch->variable_cache[sym & VmScratch::kVarCacheMask] = {
+                        store, found, sym, e.scratch->variable_cache_generation,
+                        e.impl->engine.generation(), store->generation()};
+            } else {
+                const auto &name = e.impl->linked.variables[sym].name;
+                const auto it = store->find(name);
+                if (it != store->end())
+                    found = &it->second;
+            }
+            if (!found) {
+                const auto &name = e.impl->linked.variables[sym].name;
+                const std::int32_t def = (name.starts_with("u_") || name.starts_with("tex_")) ? -1 : 0;
+                *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(def);
+            } else {
+                const std::uint64_t raw = *reinterpret_cast<const std::uint64_t *>(found);
+                if (static_cast<std::uint32_t>(raw >> 32) < 0xFFF90000u)
+                    *out = raw;
+                else
+                    new (out) Value(*found);
+            }
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    [[gnu::section(".itcm"), gnu::target("arm"), gnu::noinline]]
+    static int dsi_aot_get_var_itcm(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                    std::uint64_t *out) noexcept {
+        auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+        const auto &ins = e.program->instructions[insn_idx];
+        const auto sym = ins.symbol_id;
+        if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
+            return 0;
+        const auto scope = static_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+        VariableStore *store = &e.impl->engine;
+        if (scope == -1 || scope == -6) {
+            if (e.self_cur) store = &e.self_cur.get()->vars;
+        } else if (scope == -5) {
+            store = &e.impl->globals;
+        } else if (scope == -2) {
+            if (e.other_cur) store = &e.other_cur.get()->vars;
+        } else if (scope == -7) {
+            return dsi_aot_get_var_slow(ctx, insn_idx, out);
+        }
+        auto &vc = e.scratch->variable_cache[sym & VmScratch::kVarCacheMask];
+        if (vc.store == store && vc.symbol == sym &&
+            vc.generation == e.scratch->variable_cache_generation &&
+            vc.engine_size == e.impl->engine.generation() &&
+            vc.store_generation == store->generation()) {
+            const std::uint64_t raw = *reinterpret_cast<const std::uint64_t *>(vc.value);
+            if (static_cast<std::uint32_t>(raw >> 32) < 0xFFF90000u) {
+                *out = raw;
+                return 1;
+            }
+            new (out) Value(*vc.value);
+            return 1;
+        }
+        return dsi_aot_get_var_slow(ctx, insn_idx, out);
+    }
+
+    [[gnu::noinline, gnu::cold]]
+    static int dsi_aot_set_var_slow(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                    const std::uint64_t *in) noexcept {
+        try {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            const auto &ins = e.program->instructions[insn_idx];
+            const auto sym = ins.symbol_id;
+            if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
+                return 0;
+            const auto scope = regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+            VariableStore *store = &e.impl->engine;
+            Instance *inst = nullptr;
+            if (scope == -1 || scope == -6) {
+                if (e.self_cur) { inst = e.self_cur.get(); store = &inst->vars; }
+            } else if (scope == -5) {
+                store = &e.impl->globals;
+            } else if (scope == -2) {
+                if (e.other_cur) { inst = e.other_cur.get(); store = &inst->vars; }
+            } else if (scope == -7) {
+                store = &e.scratch->locals;
+            }
+            Value *slot_ptr = nullptr;
+            if (store != &e.scratch->locals) {
+                auto &vc = e.scratch->variable_cache[sym & VmScratch::kVarCacheMask];
+                if (vc.store == store && vc.symbol == sym &&
+                    vc.generation == e.scratch->variable_cache_generation &&
+                    vc.engine_size == e.impl->engine.generation() &&
+                    vc.store_generation == store->generation()) {
+                    slot_ptr = vc.value;
+                } else {
+                    slot_ptr = e.impl->lookup_or_create_store_var(sym, store, inst, true, inst != nullptr);
+                    if (slot_ptr)
+                        vc = {store, slot_ptr, sym, e.scratch->variable_cache_generation,
+                              e.impl->engine.generation(), store->generation()};
+                }
+            } else {
+                slot_ptr = &(*store)[e.impl->linked.variables[sym].name];
+            }
+            if (!slot_ptr)
+                return 0;
+            const std::uint64_t in_raw = *in;
+            const std::uint64_t dst_raw = *reinterpret_cast<const std::uint64_t *>(slot_ptr);
+            if (static_cast<std::uint32_t>(in_raw >> 32) < 0xFFF90000u &&
+                static_cast<std::uint32_t>(dst_raw >> 32) < 0xFFF90000u) {
+                *reinterpret_cast<std::uint64_t *>(slot_ptr) = in_raw;
+            } else {
+                *slot_ptr = *reinterpret_cast<const Value *>(in);
+            }
+            if (store == &e.impl->engine) {
+                if (e.impl->linked.variables[sym].name == "room")
+                    e.impl->pending_room = number(*reinterpret_cast<const Value *>(in));
+            } else if (inst && e.impl->linked.variables[sym].write_side_effect) {
+                const auto &name = e.impl->linked.variables[sym].name;
+                if (name == "speed" || name == "direction") {
+                    double c = 1.0, s = 0.0;
+                    fast_sincos_deg(value_number(store->at("direction")), c, s);
+                    const double spd = value_number(store->at("speed"));
+                    (*store)["hspeed"] = spd * c;
+                    (*store)["vspeed"] = -spd * s;
+                } else if (name == "hspeed" || name == "vspeed") {
+                    const double h = value_number(store->at("hspeed"));
+                    const double v = value_number(store->at("vspeed"));
+                    update_polar_from_velocity(h, v, (*store)["speed"], (*store)["direction"]);
+                }
+            }
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    [[gnu::section(".itcm"), gnu::target("arm"), gnu::noinline]]
+    static int dsi_aot_set_var_itcm(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                    const std::uint64_t *in) noexcept {
+        auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+        const auto &ins = e.program->instructions[insn_idx];
+        const auto sym = ins.symbol_id;
+        if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
+            return 0;
+        const auto scope = static_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+        VariableStore *store = &e.impl->engine;
+        Instance *inst = nullptr;
+        if (scope == -1 || scope == -6) {
+            if (e.self_cur) { inst = e.self_cur.get(); store = &inst->vars; }
+        } else if (scope == -5) {
+            store = &e.impl->globals;
+        } else if (scope == -2) {
+            if (e.other_cur) { inst = e.other_cur.get(); store = &inst->vars; }
+        } else if (scope == -7) {
+            return dsi_aot_set_var_slow(ctx, insn_idx, in);
+        }
+        if (store == &e.impl->engine || (inst && e.impl->linked.variables[sym].write_side_effect))
+            return dsi_aot_set_var_slow(ctx, insn_idx, in);
+        auto &vc = e.scratch->variable_cache[sym & VmScratch::kVarCacheMask];
+        if (vc.store == store && vc.symbol == sym &&
+            vc.generation == e.scratch->variable_cache_generation &&
+            vc.engine_size == e.impl->engine.generation() &&
+            vc.store_generation == store->generation()) {
+            Value *slot_ptr = vc.value;
+            const std::uint64_t in_raw = *in;
+            const std::uint64_t dst_raw = *reinterpret_cast<const std::uint64_t *>(slot_ptr);
+            if (static_cast<std::uint32_t>(in_raw >> 32) < 0xFFF90000u &&
+                static_cast<std::uint32_t>(dst_raw >> 32) < 0xFFF90000u) {
+                *reinterpret_cast<std::uint64_t *>(slot_ptr) = in_raw;
+                return 1;
+            }
+        }
+        return dsi_aot_set_var_slow(ctx, insn_idx, in);
+    }
+
+    [[gnu::noinline, gnu::cold]]
+    static int dsi_aot_binop_val_slow(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                      const std::uint64_t *a, const std::uint64_t *b,
+                                      std::uint64_t *out) noexcept {
+        try {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            const auto op = e.program->instructions[insn_idx].opcode();
+            const std::uint32_t ha = static_cast<std::uint32_t>((*a) >> 32);
+            const std::uint32_t hb = static_cast<std::uint32_t>((*b) >> 32);
+            Value left(*reinterpret_cast<const Value *>(a));
+            Value right(*reinterpret_cast<const Value *>(b));
+            if (ha >= 0xFFF90000u) {
+                reinterpret_cast<Value *>(const_cast<std::uint64_t *>(a))->~Value();
+                new (const_cast<std::uint64_t *>(a)) Value();
+            }
+            if (hb >= 0xFFF90000u) {
+                reinterpret_cast<Value *>(const_cast<std::uint64_t *>(b))->~Value();
+                new (const_cast<std::uint64_t *>(b)) Value();
+            }
+            Value res;
+            if (op == Opcode::add && (left.is_string() || right.is_string())) {
+                std::string s = left.is_string() ? std::string(value_string_view(left)) : std::to_string(value_number(left));
+                s += right.is_string() ? std::string(value_string_view(right)) : std::to_string(value_number(right));
+                res = Value(std::move(s));
+            } else {
+                const double da = value_number(left);
+                const double db = value_number(right);
+                switch (op) {
+                case Opcode::add: res = narrow_real_to_value(da + db); break;
+                case Opcode::sub: res = narrow_real_to_value(da - db); break;
+                case Opcode::mul: res = narrow_real_to_value(da * db); break;
+                case Opcode::div: res = narrow_real_to_value(db == 0.0 ? 0.0 : da / db); break;
+                case Opcode::rem:
+                    if (db == 0.0) return 0;
+                    res = narrow_real_to_value(std::trunc(da / db));
+                    break;
+                case Opcode::mod:
+                    if (db == 0.0) return 0;
+                    res = narrow_real_to_value(std::fmod(da, db));
+                    break;
+                case Opcode::bit_and: res = Value(static_cast<std::int32_t>(number(left) & number(right))); break;
+                case Opcode::bit_or: res = Value(static_cast<std::int32_t>(number(left) | number(right))); break;
+                case Opcode::bit_xor: res = Value(static_cast<std::int32_t>(number(left) ^ number(right))); break;
+                case Opcode::shl:
+                    res = Value(regml::bit_cast<std::int32_t>(
+                        static_cast<std::uint32_t>(number(left)) << (static_cast<unsigned>(number(right)) & 31)));
+                    break;
+                case Opcode::shr:
+                    res = Value(static_cast<std::int32_t>(number(left) >> (static_cast<unsigned>(number(right)) & 31)));
+                    break;
+                default: return 0;
+                }
+            }
+            new (out) Value(std::move(res));
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    [[gnu::section(".itcm"), gnu::target("arm"), gnu::noinline]]
+    static int dsi_aot_binop_val_itcm(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                      const std::uint64_t *a, const std::uint64_t *b,
+                                      std::uint64_t *out) noexcept {
+        const std::uint64_t ra = *a;
+        const std::uint64_t rb = *b;
+        const std::uint32_t ha = static_cast<std::uint32_t>(ra >> 32);
+        const std::uint32_t hb = static_cast<std::uint32_t>(rb >> 32);
+        if (ha == 0xFFF80001u && hb == 0xFFF80001u) {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            const auto op = e.program->instructions[insn_idx].opcode();
+            const std::int32_t ia = static_cast<std::int32_t>(ra);
+            const std::int32_t ib = static_cast<std::int32_t>(rb);
+            std::int32_t ri = 0;
+            bool ok = true;
+            switch (op) {
+            case Opcode::add: {
+                const std::int64_t s = static_cast<std::int64_t>(ia) + ib;
+                if (s >= INT32_MIN && s <= INT32_MAX) ri = static_cast<std::int32_t>(s);
+                else ok = false;
+                break;
+            }
+            case Opcode::sub: {
+                const std::int64_t s = static_cast<std::int64_t>(ia) - ib;
+                if (s >= INT32_MIN && s <= INT32_MAX) ri = static_cast<std::int32_t>(s);
+                else ok = false;
+                break;
+            }
+            case Opcode::mul: {
+                const std::int64_t s = static_cast<std::int64_t>(ia) * ib;
+                if (s >= INT32_MIN && s <= INT32_MAX) ri = static_cast<std::int32_t>(s);
+                else ok = false;
+                break;
+            }
+            case Opcode::div:
+                if (ib != 0 && !(ia == INT32_MIN && ib == -1) && (ia % ib) == 0) ri = ia / ib;
+                else ok = false;
+                break;
+            case Opcode::rem:
+                if (ib == 0) return 0;
+                if (!(ia == INT32_MIN && ib == -1)) ri = ia / ib;
+                else ok = false;
+                break;
+            case Opcode::mod:
+                if (ib == 0) return 0;
+                if (!(ia == INT32_MIN && ib == -1)) ri = ia % ib;
+                else ok = false;
+                break;
+            case Opcode::bit_and: ri = ia & ib; break;
+            case Opcode::bit_or: ri = ia | ib; break;
+            case Opcode::bit_xor: ri = ia ^ ib; break;
+            case Opcode::shl:
+                ri = regml::bit_cast<std::int32_t>(
+                    static_cast<std::uint32_t>(ia) << (static_cast<unsigned>(ib) & 31));
+                break;
+            case Opcode::shr:
+                ri = ia >> (static_cast<unsigned>(ib) & 31);
+                break;
+            default:
+                return 0;
+            }
+            if (ok) {
+                *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(ri);
+                return 1;
+            }
+        }
+        return dsi_aot_binop_val_slow(ctx, insn_idx, a, b, out);
+    }
+
+    [[gnu::noinline, gnu::cold]]
+    static int dsi_aot_cmp_val_slow(aot::AotCtx *ctx, std::uint32_t cmp_op,
+                                    const std::uint64_t *a, const std::uint64_t *b,
+                                    std::int32_t *out_bool) noexcept {
+        try {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            const std::uint32_t ha = static_cast<std::uint32_t>((*a) >> 32);
+            const std::uint32_t hb = static_cast<std::uint32_t>((*b) >> 32);
+            Value left(*reinterpret_cast<const Value *>(a));
+            Value right(*reinterpret_cast<const Value *>(b));
+            if (ha >= 0xFFF90000u) {
+                reinterpret_cast<Value *>(const_cast<std::uint64_t *>(a))->~Value();
+                new (const_cast<std::uint64_t *>(a)) Value();
+            }
+            if (hb >= 0xFFF90000u) {
+                reinterpret_cast<Value *>(const_cast<std::uint64_t *>(b))->~Value();
+                new (const_cast<std::uint64_t *>(b)) Value();
+            }
+            bool r = false;
+            if (left.is_string() && right.is_string()) {
+                const int c = value_string_view(left).compare(value_string_view(right));
+                switch (cmp_op) {
+                case 1: r = c < 0; break;
+                case 2: r = c <= 0; break;
+                case 3: r = c == 0; break;
+                case 4: r = c != 0; break;
+                case 5: r = c >= 0; break;
+                case 6: r = c > 0; break;
+                default: r = false; break;
+                }
+            } else {
+                r = compare_numbers(value_number(left), value_number(right),
+                                    static_cast<std::uint8_t>(cmp_op),
+                                    e.impl->comparison_epsilon);
+            }
+            *out_bool = r ? 1 : 0;
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    [[gnu::section(".itcm"), gnu::target("arm"), gnu::noinline]]
+    static int dsi_aot_cmp_val_itcm(aot::AotCtx *ctx, std::uint32_t cmp_op,
+                                    const std::uint64_t *a, const std::uint64_t *b,
+                                    std::int32_t *out_bool) noexcept {
+        const std::uint64_t ra = *a;
+        const std::uint64_t rb = *b;
+        const std::uint32_t ha = static_cast<std::uint32_t>(ra >> 32);
+        const std::uint32_t hb = static_cast<std::uint32_t>(rb >> 32);
+        if (ha == 0xFFF80001u && hb == 0xFFF80001u) {
+            const std::int32_t ia = static_cast<std::int32_t>(ra);
+            const std::int32_t ib = static_cast<std::int32_t>(rb);
+            bool r = false;
+            switch (cmp_op) {
+            case 1: r = ia < ib; break;
+            case 2: r = ia <= ib; break;
+            case 3: r = ia == ib; break;
+            case 4: r = ia != ib; break;
+            case 5: r = ia >= ib; break;
+            case 6: r = ia > ib; break;
+            default: r = false; break;
+            }
+            *out_bool = r ? 1 : 0;
+            return 1;
+        }
+        return dsi_aot_cmp_val_slow(ctx, cmp_op, a, b, out_bool);
+    }
+
+    [[gnu::noinline, gnu::cold]]
+    static int dsi_aot_conv_val_slow(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                     const std::uint64_t *a, std::uint64_t *out) noexcept {
+        try {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            const auto &ins = e.program->instructions[insn_idx];
+            const std::uint32_t ha = static_cast<std::uint32_t>((*a) >> 32);
+            const auto t2 = ins.type2();
+            Value v(*reinterpret_cast<const Value *>(a));
+            if (ha >= 0xFFF90000u) {
+                reinterpret_cast<Value *>(const_cast<std::uint64_t *>(a))->~Value();
+                new (const_cast<std::uint64_t *>(a)) Value();
+            }
+            Value res;
+            switch (t2) {
+            case DataType::boolean: res = Value(value_number(v) > 0.5); break;
+            case DataType::int32:
+            case DataType::int16: res = Value(static_cast<std::int32_t>(number(v))); break;
+            case DataType::real:
+            case DataType::float32: res = narrow_real_to_value(value_number(v)); break;
+            case DataType::string:
+                res = Value(v.is_string() ? std::string(value_string_view(v)) : std::to_string(value_number(v)));
+                break;
+            default: res = std::move(v); break;
+            }
+            new (out) Value(std::move(res));
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    [[gnu::section(".itcm"), gnu::target("arm"), gnu::noinline]]
+    static int dsi_aot_conv_val_itcm(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                     const std::uint64_t *a, std::uint64_t *out) noexcept {
+        auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+        const auto t2 = e.program->instructions[insn_idx].type2();
+        const std::uint64_t ra = *a;
+        const std::uint32_t ha = static_cast<std::uint32_t>(ra >> 32);
+        if (t2 == DataType::real || t2 == DataType::float32) {
+            if (ha <= 0xFFF80001u) { *out = ra; return 1; }
+        } else if (t2 == DataType::int32 || t2 == DataType::int16) {
+            if (ha == 0xFFF80001u) { *out = ra; return 1; }
+        } else if (t2 == DataType::boolean) {
+            if (ha == 0xFFF80001u) {
+                *out = (static_cast<std::int32_t>(ra) > 0) ? Value::kImmTrue : Value::kImmFalse;
+                return 1;
+            }
+        }
+        return dsi_aot_conv_val_slow(ctx, insn_idx, a, out);
+    }
+#endif
     void note_instance_geometry_write_inst(Instance *, std::string_view name) {
         if (spatial_geometry_variable(name)) {
             note_collision_geometry_change();
@@ -4783,7 +5437,7 @@ struct GameSession::Impl {
             throw Error(ErrorKind::vm, "room ID out of range");
         if (depth == 0) {
 #if REGML_DSI
-            if (linked.lazy_programs && linked.decoded_program_bytes > 512 * 1024)
+            if (linked.lazy_programs && linked.decoded_program_bytes > 768 * 1024)
                 linked.release_programs();
 #else
             linked.release_programs();
@@ -4832,6 +5486,12 @@ struct GameSession::Impl {
         }
         wiiu_load_trace("room-payload.begin");
 #if REGML_DSI
+        if (depth == 0)
+            linked.release_programs();
+        else
+            linked.release_programs(std::span<const std::size_t>(active_program_stack.data(), depth));
+        evict_program_exec_meta();
+        shrink_vm_scratch(depth);
         assets.evict_cpu_caches();
 #endif
         load_room_payload(rooms[static_cast<std::size_t>(id)]);
@@ -4872,6 +5532,10 @@ struct GameSession::Impl {
         }
         event_budget = 0;
         placed_instances.clear();
+#if REGML_DSI
+        if (placed_instances.capacity() > room.instances.size() * 2 + 64)
+            std::vector<InstancePtr>{}.swap(placed_instances);
+#endif
         if (placed_instances.capacity() < room.instances.size())
             placed_instances.reserve(room.instances.size());
         if (instances.size() < 10000)
@@ -4952,7 +5616,7 @@ struct GameSession::Impl {
     [[gnu::always_inline]] static inline Value *itcm_lookup_cached(
         VmScratch &scratch, std::uint32_t var_gen, std::uint32_t sym_id,
         VariableStore *target_store, std::uint32_t engine_gen, bool check_engine = false) noexcept {
-        const auto &vc = scratch.variable_cache[sym_id & 255U];
+        const auto &vc = scratch.variable_cache[sym_id & VmScratch::kVarCacheMask];
         if (vc.generation == var_gen && vc.symbol == sym_id && vc.store == target_store && vc.value != nullptr &&
             vc.store_generation == target_store->generation() &&
             (!check_engine || vc.engine_size == engine_gen))
@@ -5005,8 +5669,8 @@ struct GameSession::Impl {
         auto &stack = scratch.stack;
         auto &stack_types = scratch.stack_types;
         auto &locals = scratch.locals;
-        auto &local_slots = scratch.local_slots;
-        auto &local_slot_present = scratch.local_slot_present;
+        auto *const local_slots = &scratch.local_slots[0];
+        auto *const local_slot_present = &scratch.local_slot_present[0];
         const auto *ins_arr = program.instructions.data();
         const std::size_t n_ins = program.instructions.size();
         const auto *branch_targets = exec_meta.branch_targets.data();
@@ -5043,7 +5707,7 @@ struct GameSession::Impl {
             Value *resolved = lookup_or_create_store_var(sym_id, target_store, target_inst, create,
                                                          check_engine);
             if (resolved) {
-                scratch.variable_cache[sym_id & 255U] = {
+                scratch.variable_cache[sym_id & VmScratch::kVarCacheMask] = {
                     target_store, resolved, sym_id, var_gen,
                     engine.generation(), target_store->generation()};
             }
@@ -5052,7 +5716,7 @@ struct GameSession::Impl {
         auto get_engine_indexed = [&](std::uint32_t sym_id, int index, bool create) -> Value * {
             const auto engine_gen = engine.generation();
             auto &entry = scratch.flat_cache
-                [((sym_id * 2654435761U) ^ (static_cast<std::uint32_t>(index) * 40503U)) & 127U];
+                [((sym_id * 2654435761U) ^ (static_cast<std::uint32_t>(index) * 40503U)) & VmScratch::kFlatCacheMask];
             if (entry.value && entry.symbol == sym_id && entry.index == index &&
                 entry.engine_size == engine_gen)
                 return entry.value;
@@ -6713,8 +7377,8 @@ struct GameSession::Impl {
                 --depth;
 #if REGML_DSI
                 if (linked.lazy_programs &&
-                    ((depth == 0 && linked.decoded_program_bytes > 512 * 1024) ||
-                     linked.decoded_program_bytes > 768 * 1024))
+                    ((depth == 0 && linked.decoded_program_bytes > 768 * 1024) ||
+                     linked.decoded_program_bytes > 1024 * 1024))
                     linked.release_programs(std::span<const std::size_t>(active_programs.data(), depth));
 #else
                 if (depth == 0)
@@ -7167,7 +7831,8 @@ struct GameSession::Impl {
             scratch.variable_cache_generation == 0) {
             scratch.variable_cache_death_epoch = store_death_epoch;
             if (++scratch.variable_cache_generation == 0) {
-                scratch.variable_cache.fill({});
+                std::fill_n(&scratch.variable_cache[0], VmScratch::kVarCacheSize,
+                            VmScratch::VariableCacheEntry{});
                 scratch.variable_cache_generation = 1;
             }
         }
@@ -7197,7 +7862,7 @@ struct GameSession::Impl {
                 if (offset > std::numeric_limits<std::uint32_t>::max())
                     return program.instruction_at(offset);
                 const auto cache_offset = static_cast<std::uint32_t>(offset);
-                auto &cached = scratch.branch_cache[(offset >> 2) & 63U];
+                auto &cached = scratch.branch_cache[(offset >> 2) & VmScratch::kBranchCacheMask];
                 if (cached.offset == cache_offset)
                     return cached.instruction_index;
                 const auto found = program.instruction_at(offset);
@@ -7271,6 +7936,613 @@ struct GameSession::Impl {
         } instruction_count_guard{instruction_count, executed_in_code};
         std::size_t last_instruction_pc = pc;
         try {
+#if REGML_DSI
+            if (!streamed && exec_meta && !struct_self && pc == 0 && dsi_aot.active() &&
+                exec_meta->local_slot_count <= VmScratch::kMaxLocalSlots) {
+                extern std::uint32_t g_dsi_aot_state;
+                if (g_dsi_aot_state == 0) g_dsi_aot_state = 1;
+                if (const auto *aot_entry = dsi_aot.find_entry(static_cast<std::uint32_t>(code))) {
+                    if (aot_entry->hash_state == 0) {
+                        const auto raw_cb = package.code_bytes(static_cast<std::size_t>(code));
+                        const auto h = aot::fnv1a64(raw_cb.data(), raw_cb.size());
+                        aot_entry->hash_state = (h == aot_entry->bytecode_hash) ? 1 : 2;
+                    }
+                    if (aot_entry->hash_state != 1) {
+                        g_dsi_aot_state = 2;
+                    } else if (aot_entry->expected_local_count != exec_meta->local_slot_count) {
+                        g_dsi_aot_state = 3;
+                    } else {
+                        g_dsi_aot_state = 4;
+                        static_assert(sizeof(Value) == sizeof(std::uint64_t));
+                        using AotCallEnv = DsiAotCallEnv;
+                        AotCallEnv aot_env{this, &program, exec_meta, &scratch, self, other, code, scratch.environment_count};
+                        static const aot::AotHostTable kHost = []() {
+                            aot::AotHostTable t{};
+                            t.abi_version = aot::kAbiVersion;
+                            t.i32_div = [](std::int32_t a, std::int32_t b, std::int32_t *out) -> int {
+                                if (b == 0 || (a == std::numeric_limits<std::int32_t>::min() && b == -1))
+                                    return 0;
+                                *out = a / b;
+                                return 1;
+                            };
+                            t.i32_mod = [](std::int32_t a, std::int32_t b, std::int32_t *out) -> int {
+                                if (b == 0 || (a == std::numeric_limits<std::int32_t>::min() && b == -1))
+                                    return 0;
+                                *out = a % b;
+                                return 1;
+                            };
+                            t.val_copy = [](std::uint64_t *dst, const std::uint64_t *src) {
+                                new (dst) Value(*reinterpret_cast<const Value *>(src));
+                            };
+                            t.val_release = [](std::uint64_t *v) {
+                                reinterpret_cast<Value *>(v)->~Value();
+                                new (v) Value();
+                            };
+                            t.to_truthy = [](const std::uint64_t *v) -> int {
+                                return value_number(*reinterpret_cast<const Value *>(v)) > 0.5 ? 1 : 0;
+                            };
+                            t.load_const = [](aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                              std::uint64_t *out) -> int {
+                                try {
+                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
+                                    const auto &ins = e.program->instructions[insn_idx];
+                                    Value res;
+                                    if (ins.type1 == DataType::string)
+                                        res = PackageString{e.impl->package.string_at(ins.reference_value())};
+                                    else if (ins.immediate_kind == Instruction::ImmediateKind::int32 &&
+                                             ins.symbol_id != Instruction::no_symbol)
+                                        res = FunctionReference{ins.symbol_id};
+                                    else if (ins.immediate_kind == Instruction::ImmediateKind::int32)
+                                        res = ins.immediate_i32();
+                                    else if (ins.immediate_kind == Instruction::ImmediateKind::real64 ||
+                                             ins.immediate_kind == Instruction::ImmediateKind::real32)
+                                        res = narrow_real_to_value(ins.immediate_real());
+                                    else if (ins.immediate_kind == Instruction::ImmediateKind::int64)
+                                        res = narrow_i64_to_value(ins.immediate_i64());
+                                    else
+                                        return 0;
+                                    new (out) Value(std::move(res));
+                                    return 1;
+                                } catch (...) {
+                                    return 0;
+                                }
+                            };
+                            t.get_var = &Impl::dsi_aot_get_var_itcm;
+                            t.set_var = &Impl::dsi_aot_set_var_itcm;
+                            t.load_local = [](aot::AotCtx *ctx, std::uint32_t slot,
+                                              std::uint32_t insn_idx, std::uint64_t *out) -> int {
+                                try {
+                                    if (slot >= VmScratch::kMaxLocalSlots)
+                                        return 0;
+                                    const std::size_t wi = slot >> 6;
+                                    const std::uint64_t bit = std::uint64_t{1} << (slot & 63);
+                                    if ((ctx->local_present[wi] & bit) != 0) {
+                                        new (out) Value(*reinterpret_cast<const Value *>(&ctx->local_slots[slot]));
+                                        return 1;
+                                    }
+                                    new (out) Value(std::int32_t{0});
+                                    (void)insn_idx;
+                                    return 1;
+                                } catch (...) {
+                                    return 0;
+                                }
+                            };
+                            t.store_local = [](aot::AotCtx *ctx, std::uint32_t slot,
+                                               const std::uint64_t *in) -> int {
+                                try {
+                                    if (slot >= VmScratch::kMaxLocalSlots)
+                                        return 0;
+                                    *reinterpret_cast<Value *>(&ctx->local_slots[slot]) =
+                                        *reinterpret_cast<const Value *>(in);
+                                    ctx->local_present[slot >> 6] |= (std::uint64_t{1} << (slot & 63));
+                                    return 1;
+                                } catch (...) {
+                                    return 0;
+                                }
+                            };
+                            t.binop_val = &Impl::dsi_aot_binop_val_itcm;
+                            t.unary_val = [](aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                              const std::uint64_t *a, std::uint64_t *out) -> int {
+                                try {
+                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
+                                    const auto &ins = e.program->instructions[insn_idx];
+                                    const std::uint64_t ra = *a;
+                                    const std::uint32_t ha = static_cast<std::uint32_t>(ra >> 32);
+                                    if (ha == 0xFFF80001u) {
+                                        const std::int32_t ia = static_cast<std::int32_t>(ra);
+                                        if (ins.opcode() == Opcode::neg) {
+                                            if (ia != INT32_MIN) {
+                                                *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(-ia);
+                                                return 1;
+                                            }
+                                        } else if (ins.type1 == DataType::boolean) {
+                                            *out = (ia > 0) ? Value::kImmFalse : Value::kImmTrue;
+                                            return 1;
+                                        } else {
+                                            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(~ia);
+                                            return 1;
+                                        }
+                                    }
+                                    Value v(*reinterpret_cast<const Value *>(a));
+                                    if (ha >= 0xFFF90000u) {
+                                        reinterpret_cast<Value *>(const_cast<std::uint64_t *>(a))->~Value();
+                                        new (const_cast<std::uint64_t *>(a)) Value();
+                                    }
+                                    Value res;
+                                    if (ins.opcode() == Opcode::neg)
+                                        res = narrow_real_to_value(-value_number(v));
+                                    else if (ins.type1 == DataType::boolean)
+                                        res = Value(!(value_number(v) > 0.5));
+                                    else
+                                        res = Value(static_cast<std::int32_t>(~number(v)));
+                                    new (out) Value(std::move(res));
+                                    return 1;
+                                } catch (...) {
+                                    return 0;
+                                }
+                            };
+                            t.conv_val = &Impl::dsi_aot_conv_val_itcm;
+                            t.cmp_val = &Impl::dsi_aot_cmp_val_itcm;
+                            t.call_fn = [](aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                            std::uint64_t *args, std::uint32_t argc,
+                                            std::uint64_t *out) -> int {
+                                try {
+                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
+                                    const auto &ins = e.program->instructions[insn_idx];
+                                    if (ins.symbol_id == Instruction::no_symbol ||
+                                        ins.symbol_id >= e.impl->function_targets_.size())
+                                        return 0;
+                                    const auto &target = e.impl->function_targets_[ins.symbol_id];
+                                    auto release_arg = [](std::uint64_t *slot) noexcept {
+                                        if (static_cast<std::uint32_t>((*slot) >> 32) >= 0xFFF90000u) {
+                                            reinterpret_cast<Value *>(slot)->~Value();
+                                            new (slot) Value();
+                                        }
+                                    };
+                                    // Fast paths operate directly on args[] without touching e.scratch->arguments.
+                                    if (argc == 1 && target.builtin) {
+                                        const Value &a0 = *reinterpret_cast<const Value *>(&args[0]);
+                                        if (target.builtin == &Impl::builtin_ord) {
+                                            const auto sv = value_string_view(a0);
+                                            const std::int32_t ch = sv.empty() ? 0 : static_cast<std::int32_t>(static_cast<unsigned char>(sv[0]));
+                                            release_arg(&args[0]);
+                                            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(ch);
+                                            return 1;
+                                        }
+                                        if (target.builtin == &Impl::builtin_string_length) {
+                                            const std::int32_t len = static_cast<std::int32_t>(value_string_view(a0).size());
+                                            release_arg(&args[0]);
+                                            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(len);
+                                            return 1;
+                                        }
+                                        if (target.builtin == &Impl::builtin_floor ||
+                                            target.builtin == &Impl::builtin_round ||
+                                            target.builtin == &Impl::builtin_h_real) {
+                                            const std::uint64_t raw0 = args[0];
+                                            if (static_cast<std::uint32_t>(raw0 >> 32) == 0xFFF80001u) {
+                                                *out = raw0;
+                                                return 1;
+                                            }
+                                            if (target.builtin == &Impl::builtin_floor) {
+                                                const double dv = std::floor(value_number(a0));
+                                                release_arg(&args[0]);
+                                                new (out) Value(narrow_real_to_value(dv));
+                                                return 1;
+                                            }
+                                            if (target.builtin == &Impl::builtin_round) {
+                                                const double dv = std::rint(value_number(a0));
+                                                release_arg(&args[0]);
+                                                new (out) Value(narrow_real_to_value(dv));
+                                                return 1;
+                                            }
+                                        }
+                                        if (target.builtin == &Impl::builtin_fast_random) {
+                                            const double max_v = value_number(a0);
+                                            const double u = static_cast<double>(e.impl->random()) /
+                                                             (static_cast<double>(std::mt19937::max()) + 1.0);
+                                            release_arg(&args[0]);
+                                            new (out) Value(max_v * u);
+                                            return 1;
+                                        }
+                                        if (target.builtin == &Impl::builtin_fast_abs &&
+                                            static_cast<std::uint32_t>(args[0] >> 32) == 0xFFF80001u) {
+                                            const std::int32_t iv = static_cast<std::int32_t>(args[0]);
+                                            const std::int32_t av = (iv < 0 && iv != INT32_MIN) ? -iv : iv;
+                                            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(av);
+                                            return 1;
+                                        }
+                                    } else if (argc == 2 && target.builtin == &Impl::builtin_string_char_at) {
+                                        // GML pushes arguments in reverse order: args[1] = str, args[0] = 1-based pos.
+                                        const Value &sval = *reinterpret_cast<const Value *>(&args[1]);
+                                        const Value &ival = *reinterpret_cast<const Value *>(&args[0]);
+                                        const auto sv = value_string_view(sval);
+                                        const std::int32_t raw_idx = static_cast<std::uint32_t>(args[0] >> 32) == 0xFFF80001u
+                                                                         ? static_cast<std::int32_t>(args[0])
+                                                                         : static_cast<std::int32_t>(value_number(ival));
+                                        const int at = raw_idx > 1 ? raw_idx - 1 : 0;
+                                        const std::uint64_t packed =
+                                            (at >= 0 && static_cast<std::size_t>(at) < sv.size())
+                                                ? (Value::kNanBoxPrefix | Value::kTagImm | Value::kImmPkgCharSubtag |
+                                                   static_cast<unsigned char>(sv[static_cast<std::size_t>(at)]))
+                                                : Value::kImmPkgEmpty;
+                                        release_arg(&args[1]);
+                                        release_arg(&args[0]);
+                                        *out = packed;
+                                        return 1;
+                                    }
+                                    auto &call_args = e.scratch->arguments;
+                                    const std::size_t saved_argc = call_args.size();
+                                    // GML pushes arguments in reverse order (top of stack is arg0).
+                                    for (std::uint32_t i = 0; i < argc; ++i)
+                                        call_args.emplace_back(*reinterpret_cast<const Value *>(&args[argc - 1 - i]));
+                                    for (std::uint32_t i = 0; i < argc; ++i)
+                                        release_arg(&args[i]);
+                                    std::span<const Value> arg_span(call_args.data() + saved_argc, argc);
+                                    Value res;
+                                    if (target.script_code >= 0) {
+                                        res = e.impl->execute(target.script_code, e.self_cur,
+                                                              arg_span, e.other_cur, {});
+                                    } else if (target.builtin) {
+                                        const auto &fn_name =
+                                            e.impl->linked.functions[ins.symbol_id].name;
+                                        res = (e.impl->*target.builtin)(
+                                            fn_name, arg_span, e.self_cur, e.other_cur, {});
+                                    } else {
+                                        const auto &fn_name =
+                                            e.impl->linked.functions[ins.symbol_id].name;
+                                        res = e.impl->call(
+                                            fn_name, arg_span, e.self_cur, e.other_cur, {}, target.builtin_index);
+                                    }
+                                    call_args.resize(saved_argc);
+                                    new (out) Value(std::move(res));
+                                    return 1;
+                                } catch (...) {
+                                    return 0;
+                                }
+                            };
+                            t.get_var_ext = [](aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                               std::uint64_t *base, std::uint32_t addr_argc,
+                                               std::uint64_t *out) -> int {
+                                try {
+                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
+                                    const auto &ins = e.program->instructions[insn_idx];
+                                    const auto sym = ins.symbol_id;
+                                    if (sym == Instruction::no_symbol ||
+                                        sym >= e.impl->linked.variables.size())
+                                        return 0;
+                                    // Copy & release address operands (top of stack is index for 0x0, scope for 0x80).
+                                    Value scope_v, idx_v;
+                                    if (addr_argc == 2) {
+                                        scope_v = *reinterpret_cast<const Value *>(&base[0]);
+                                        idx_v = *reinterpret_cast<const Value *>(&base[1]);
+                                    } else if (addr_argc == 1) {
+                                        scope_v = *reinterpret_cast<const Value *>(&base[0]);
+                                    } else {
+                                        return 0;
+                                    }
+                                    for (std::uint32_t k = 0; k < addr_argc; ++k) {
+                                        reinterpret_cast<Value *>(&base[k])->~Value();
+                                        new (&base[k]) Value();
+                                    }
+                                    const int sc = scope_number(scope_v);
+                                    if (sc == -9)
+                                        return 0; // 2D array -> safe deopt to VM
+                                    const auto &name = e.impl->linked.variables[sym].name;
+                                    VariableStore *store = &e.impl->engine;
+                                    if (sc == -7) store = &e.scratch->locals;
+                                    else if (sc == -5) store = &e.impl->globals;
+                                    else if (sc == -2 && e.other_cur) store = &(e.other_cur)->vars;
+                                    else if ((sc == -1 || sc == -6) && e.self_cur) store = &(e.self_cur)->vars;
+                                    else if (sc >= 100000) {
+                                        if (auto target = [&]() -> InstancePtr { InstancePtr hit; e.impl->visit_target_candidates(sc, [&](const InstancePtr &t) { if (t->alive && !t->deactivated) { hit = t; return true; } return false; }); return hit; }())
+                                            store = &target->vars;
+                                        else {
+                                            new (out) Value(std::int32_t{0});
+                                            return 1;
+                                        }
+                                    } else if (sc >= 0) {
+                                        bool got = false;
+                                        e.impl->visit_target_candidates(sc, [&](const InstancePtr &target) {
+                                            if (target->alive && !target->deactivated) {
+                                                store = &target->vars;
+                                                got = true;
+                                                return true;
+                                            }
+                                            return false;
+                                        });
+                                        if (!got) {
+                                            new (out) Value(std::int32_t{0});
+                                            return 1;
+                                        }
+                                    }
+                                    if (addr_argc == 2) {
+                                        const int arr_i = number(idx_v);
+                                        if (name == "alarm") {
+                                            Instance *ai = (sc == -1 || sc == -6) ? e.self_cur.get()
+                                                         : (sc == -2) ? e.other_cur.get() : nullptr;
+                                            if (ai && arr_i >= 0 && arr_i < 12) {
+                                                new (out) Value(ai->v_alarm[arr_i]);
+                                                return 1;
+                                            }
+                                            new (out) Value(std::int32_t{0});
+                                            return 1;
+                                        }
+                                        if (name.starts_with("view_") && arr_i >= 0 && arr_i < 8) {
+                                            const std::string key = std::string(name) + "[" + std::to_string(arr_i) + "]";
+                                            const auto vit = e.impl->engine.find(key);
+                                            if (vit != e.impl->engine.end()) {
+                                                new (out) Value(vit->second);
+                                                return 1;
+                                            }
+                                        }
+                                        const auto it = store->find(name);
+                                        if (it != store->end() && it->second.is_array() && arr_i >= 0) {
+                                            auto arr_p = value_get_if<ArrayPtr>(&it->second); auto arr = arr_p ? *arr_p : ArrayPtr{};
+                                            if (arr) {
+                                                if (const auto *found_el = arr->elements.find(arr_i)) {
+                                                    new (out) Value(*found_el);
+                                                    return 1;
+                                                }
+                                            }
+                                        }
+                                        new (out) Value(std::int32_t{0});
+                                        return 1;
+                                    }
+                                    const auto it = store->find(name);
+                                    if (it == store->end()) {
+                                        new (out) Value(std::int32_t{0});
+                                        return 1;
+                                    }
+                                    new (out) Value(it->second);
+                                    return 1;
+                                } catch (...) {
+                                    return 0;
+                                }
+                            };
+                            t.set_var_ext = [](aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                               std::uint64_t *base, std::uint32_t pop_count) -> int {
+                                try {
+                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
+                                    const auto &ins = e.program->instructions[insn_idx];
+                                    const auto sym = ins.symbol_id;
+                                    if (sym == Instruction::no_symbol ||
+                                        sym >= e.impl->linked.variables.size())
+                                        return 0;
+                                    Value val, scope_v, idx_v;
+                                    const bool var_type = (ins.type1 == DataType::variable);
+                                    if (pop_count == 3) {
+                                        if (var_type) {
+                                            val = *reinterpret_cast<const Value *>(&base[0]);
+                                            scope_v = *reinterpret_cast<const Value *>(&base[1]);
+                                            idx_v = *reinterpret_cast<const Value *>(&base[2]);
+                                        } else {
+                                            scope_v = *reinterpret_cast<const Value *>(&base[0]);
+                                            idx_v = *reinterpret_cast<const Value *>(&base[1]);
+                                            val = *reinterpret_cast<const Value *>(&base[2]);
+                                        }
+                                    } else if (pop_count == 2) {
+                                        if (var_type) {
+                                            val = *reinterpret_cast<const Value *>(&base[0]);
+                                            scope_v = *reinterpret_cast<const Value *>(&base[1]);
+                                        } else {
+                                            scope_v = *reinterpret_cast<const Value *>(&base[0]);
+                                            val = *reinterpret_cast<const Value *>(&base[1]);
+                                        }
+                                    } else {
+                                        return 0;
+                                    }
+                                    for (std::uint32_t k = 0; k < pop_count; ++k) {
+                                        reinterpret_cast<Value *>(&base[k])->~Value();
+                                        new (&base[k]) Value();
+                                    }
+                                    const int sc = scope_number(scope_v);
+                                    if (sc == -9)
+                                        return 0; // 2D array -> safe deopt to VM
+                                    const auto &name = e.impl->linked.variables[sym].name;
+                                    VariableStore *store = &e.impl->engine;
+                                    if (sc == -7) store = &e.scratch->locals;
+                                    else if (sc == -5) store = &e.impl->globals;
+                                    else if (sc == -2 && e.other_cur) store = &(e.other_cur)->vars;
+                                    else if ((sc == -1 || sc == -6) && e.self_cur) store = &(e.self_cur)->vars;
+                                    else if (sc >= 100000) {
+                                        if (auto target = [&]() -> InstancePtr { InstancePtr hit; e.impl->visit_target_candidates(sc, [&](const InstancePtr &t) { if (t->alive && !t->deactivated) { hit = t; return true; } return false; }); return hit; }())
+                                            store = &target->vars;
+                                        else
+                                            return 1;
+                                    } else if (sc >= 0) {
+                                        e.impl->visit_target_candidates(sc, [&](const InstancePtr &target) {
+                                            if (target->alive && !target->deactivated) {
+                                                if (pop_count == 3) {
+                                                    const int arr_i = number(idx_v);
+                                                    auto &slot = target->vars[name];
+                                                    if (!slot.is_array())
+                                                        slot = ArrayPtr(new ArrayValue);
+                                                    auto arr_p = value_get_if<ArrayPtr>(&slot); auto arr = arr_p ? *arr_p : ArrayPtr{};
+                                                    if (arr_i >= 0 && arr) {
+                                                        arr->elements[arr_i] = val;
+                                                    }
+                                                } else {
+                                                    target->vars[name] = val;
+                                                }
+                                            }
+                                            return false;
+                                        });
+                                        return 1;
+                                    }
+                                    if (pop_count == 3) {
+                                        const int arr_i = number(idx_v);
+                                        if (name == "alarm") {
+                                            Instance *ai = (sc == -1 || sc == -6) ? e.self_cur.get()
+                                                         : (sc == -2) ? e.other_cur.get() : nullptr;
+                                            if (ai && arr_i >= 0 && arr_i < 12) {
+                                                ai->v_alarm[arr_i] = val;
+                                                ai->active_alarm_mask |= (1u << arr_i);
+                                            }
+                                            return 1;
+                                        }
+                                        if (name.starts_with("view_") && arr_i >= 0 && arr_i < 8) {
+                                            const std::string key = std::string(name) + "[" + std::to_string(arr_i) + "]";
+                                            e.impl->engine[key] = val;
+                                            return 1;
+                                        }
+                                        auto &slot = (*store)[name];
+                                        if (!slot.is_array())
+                                            slot = ArrayPtr(new ArrayValue);
+                                        auto arr_p = value_get_if<ArrayPtr>(&slot); auto arr = arr_p ? *arr_p : ArrayPtr{};
+                                        if (arr_i >= 0 && arr) {
+                                            arr->elements[arr_i] = val;
+                                        }
+                                    } else {
+                                        (*store)[name] = val;
+                                    }
+                                    return 1;
+                                } catch (...) {
+                                    return 0;
+                                }
+                            };
+                            t.push_env = [](aot::AotCtx *ctx, std::uint64_t *scope_val,
+                                            std::int32_t *out_skip) -> int {
+                                try {
+                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
+                                    const Value sv = *reinterpret_cast<const Value *>(scope_val);
+                                    reinterpret_cast<Value *>(scope_val)->~Value();
+                                    new (scope_val) Value();
+                                    const int scope = scope_number(sv);
+                                    if (scope == -9)
+                                        return 0;
+                                    auto &envs = e.scratch->environments;
+                                    auto &ec = e.scratch->environment_count;
+                                    if (ec == envs.size())
+                                        envs.emplace_back();
+                                    auto &env = envs[ec];
+                                    env.saved = e.self_cur;
+                                    env.saved_other = e.other_cur;
+                                    env.saved_struct = {};
+                                    env.index = 0;
+                                    env.struct_scope = false;
+                                    env.choices.clear();
+                                    if (scope == -1) {
+                                        if (e.self_cur)
+                                            env.choices.push_back(e.self_cur);
+                                    } else if (scope == -2) {
+                                        if (e.other_cur && e.other_cur->alive)
+                                            env.choices.push_back(e.other_cur);
+                                    } else {
+                                        e.impl->visit_target_candidates(scope, [&](const InstancePtr &inst) {
+                                            if (inst->alive && !inst->deactivated)
+                                                env.choices.push_back(inst);
+                                            return false;
+                                        });
+                                    }
+                                    if (env.choices.empty()) {
+                                        env.saved.reset();
+                                        env.saved_other.reset();
+                                        *out_skip = 1;
+                                    } else {
+                                        ++ec;
+                                        e.other_cur = e.self_cur;
+                                        e.self_cur = env.choices[0];
+                                        *out_skip = 0;
+                                    }
+                                    return 1;
+                                } catch (...) {
+                                    return 0;
+                                }
+                            };
+                            t.pop_env = [](aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                           std::int32_t *out_again) -> int {
+                                try {
+                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
+                                    const auto &ins = e.program->instructions[insn_idx];
+                                    auto &envs = e.scratch->environments;
+                                    auto &ec = e.scratch->environment_count;
+                                    if (ec == 0)
+                                        return 0;
+                                    auto &env = envs[ec - 1];
+                                    if (!ins.environment_exit() && ++env.index < env.choices.size()) {
+                                        e.self_cur = env.choices[env.index];
+                                        *out_again = 1;
+                                    } else {
+                                        e.self_cur = env.saved;
+                                        e.other_cur = env.saved_other;
+                                        --ec;
+                                        env.choices.clear();
+                                        if (env.choices.capacity() > 256)
+                                            std::vector<InstancePtr>{}.swap(env.choices);
+                                        env.saved.reset();
+                                        env.saved_other.reset();
+                                        *out_again = 0;
+                                    }
+                                    return 1;
+                                } catch (...) {
+                                    return 0;
+                                }
+                            };
+                            return t;
+                        }();
+                        aot::AotCtx aot_ctx{};
+                        aot_ctx.local_slots = reinterpret_cast<std::uint64_t *>(scratch.local_slots);
+                        aot_ctx.local_present = scratch.local_slot_present;
+                        aot_ctx.gml_pc = 0;
+                        aot_ctx.budget = static_cast<std::uint32_t>(event_budget);
+                        aot_ctx.env = &aot_env;
+                        const std::uint32_t aot_res = aot_entry->fn(&kHost, &aot_ctx, 0);
+                        if (aot_res == aot::kDone) {
+                            while (scratch.environment_count > aot_env.saved_env_count) {
+                                --scratch.environment_count;
+                                auto &env = scratch.environments[scratch.environment_count];
+                                env.choices.clear();
+                                env.saved.reset();
+                                env.saved_other.reset();
+                            }
+#if REGML_DSI
+                            extern std::uint32_t g_dsi_aot_ok;
+                            ++g_dsi_aot_ok;
+#endif
+                            executed_in_code += aot_entry->compiled_ops;
+                            event_budget += aot_entry->compiled_ops;
+                            return std::monostate{};
+                        }
+#if REGML_DSI
+                        extern std::uint32_t g_dsi_aot_deopt;
+                        ++g_dsi_aot_deopt;
+#endif
+                        self = aot_env.self_cur;
+                        other = aot_env.other_cur;
+                        const std::uint32_t deopt_pc = aot_res >> 8;
+                        const auto reason = static_cast<std::uint8_t>(aot_res & 0xFFu);
+                        const auto detail = dsi_aot.format_deopt_detail(
+                            *aot_entry, deopt_pc, reason);
+                        std::printf("[AOT] %.*s: %s -> VM\n",
+                                    static_cast<int>(package.code_name(static_cast<std::size_t>(code)).size()),
+                                    package.code_name(static_cast<std::size_t>(code)).data(),
+                                    detail.c_str());
+                        std::fflush(stdout);
+                        if (aot_ctx.eval_sp > 0 &&
+                            static_cast<std::size_t>(aot_ctx.eval_sp) <= aot::kMaxEvalStack) {
+                            if (reason == aot::kDeoptHostError || reason == aot::kDeoptOom ||
+                                reason == aot::kDeoptDivZero) {
+                                for (std::int32_t si = 0; si < aot_ctx.eval_sp; ++si) {
+                                    reinterpret_cast<Value *>(&aot_ctx.eval_stack[si])->~Value();
+                                    new (&aot_ctx.eval_stack[si]) Value();
+                                }
+                            } else {
+                                for (std::int32_t si = 0; si < aot_ctx.eval_sp; ++si) {
+                                    Value v = std::move(*reinterpret_cast<Value *>(&aot_ctx.eval_stack[si]));
+                                    reinterpret_cast<Value *>(&aot_ctx.eval_stack[si])->~Value();
+                                    new (&aot_ctx.eval_stack[si]) Value();
+                                    stack.push_back(std::move(v));
+                                    stack_types.push_back(DataType::variable);
+                                }
+                            }
+                        }
+                        pc = deopt_pc;
+                        if (const auto resume_idx = program.instruction_at(pc))
+                            instruction_index = *resume_idx;
+                    }
+                }
+            }
+#endif
             while (pc < program.byte_length) {
                 if (!streamed && exec_meta && !struct_self) {
                     Value fast_result;
@@ -7338,7 +8610,7 @@ struct GameSession::Impl {
                         ins.symbol_id != Instruction::no_symbol &&
                         (writing ? linked.variables[id].write_side_effect : linked.variables[id].read_side_effect);
                     if (ins.symbol_id != Instruction::no_symbol && !side_effect_variable && kind == 0xa0) {
-                        auto &cached = scratch.variable_cache[id & 255U];
+                        auto &cached = scratch.variable_cache[id & VmScratch::kVarCacheMask];
                         if (cached.generation == variable_cache_generation && cached.symbol == id &&
                             cached.value) {
                             if (encoded_scope == -7 && cached.store == &locals &&
@@ -7682,7 +8954,7 @@ struct GameSession::Impl {
                         const bool cacheable =
                             !multi_target && !explicit_struct && name != "depth" && name != "layer" &&
                             (store != &engine || (name != "event_type" && name != "event_number"));
-                        auto &cached = scratch.variable_cache[id % scratch.variable_cache.size()];
+                        auto &cached = scratch.variable_cache[id & VmScratch::kVarCacheMask];
                         const bool cache_hit = cacheable && cached.generation == variable_cache_generation &&
                                                cached.symbol == id && cached.store == store &&
                                                cached.store_generation == store->generation() && cached.value;
@@ -8531,6 +9803,12 @@ struct GameSession::Impl {
         } catch (const std::bad_alloc &) {
             current_code = code;
             current_vm_address = program.origin + pc;
+#if REGML_DSI
+            evict_program_exec_meta();
+            shrink_vm_scratch(depth);
+            assets.evict_cpu_caches();
+            linked.release_programs(std::span<const std::size_t>(active_program_stack.data(), depth));
+#endif
 #if REGML_WIIU
             wiiu_load_trace(std::string("vm-bad-alloc code=") +
                             std::string(package.code_name(static_cast<std::size_t>(code))) +
@@ -9712,6 +10990,11 @@ struct GameSession::Impl {
         throw Error(ErrorKind::unsupported, "engine built-in pending: " + std::string(name));
     }
     void tick(const KeyboardState &input, const KeyboardState &edges) {
+#if REGML_DSI
+        extern std::uint64_t g_dsi_lg_ticks, g_dsi_dr_ticks;
+        const std::uint64_t dsi_lg_t0 = dsi_timer_ticks();
+        std::uint64_t dsi_dr_t0 = dsi_lg_t0;
+#endif
         const auto profile_start = profile_tick_timing ? ProfileClock::now() : ProfileClock::time_point{};
         auto draw_start = ProfileClock::time_point{};
         last_logic_ms = last_draw_ms = 0;
@@ -10191,6 +11474,10 @@ struct GameSession::Impl {
                 }
             }
             allocation_stage = "room view setup";
+#if REGML_DSI
+            dsi_dr_t0 = dsi_timer_ticks();
+            g_dsi_lg_ticks = dsi_dr_t0 - dsi_lg_t0;
+#endif
             if (profile_tick_timing) {
                 draw_start = ProfileClock::now();
                 last_logic_ms = std::chrono::duration<double, std::milli>(draw_start - profile_start).count();
@@ -10874,6 +12161,9 @@ struct GameSession::Impl {
             }
             gui_draw_active = false;
             assets.view(0, 0, 1, 1, 0, 0);
+#if REGML_DSI
+            g_dsi_dr_ticks = dsi_timer_ticks() - dsi_dr_t0;
+#endif
             if (profile_tick_timing) {
                 const auto now = ProfileClock::now();
                 last_draw_phases_ms[5] =
@@ -10900,6 +12190,10 @@ struct GameSession::Impl {
             return;
         } catch (const std::bad_alloc &) {
 #if REGML_WII || REGML_DSI
+#if REGML_DSI
+            evict_program_exec_meta();
+            shrink_vm_scratch(depth);
+#endif
             linked.release_programs();
             assets.evict_cpu_caches();
             if (!load_chunks.empty())

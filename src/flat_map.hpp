@@ -196,6 +196,9 @@ class FlatMap {
     std::uint32_t generation() const noexcept {
         return generation_;
     }
+    const std::uint32_t *generation_ptr() const noexcept {
+        return &generation_;
+    }
 
     iterator begin() noexcept {
         return iterator(slots_.data(), occupied_.data(), 0, slots_.size());

@@ -6,6 +6,19 @@
 #include <map>
 #include <tuple>
 namespace regml {
+#if REGML_DSI
+std::uint64_t dsi_timer_ticks() noexcept;
+std::uint32_t g_dsi_dec_cnt = 0;
+std::uint64_t g_dsi_dec_ticks = 0;
+int g_dsi_dec_last_code = -1;
+std::uint64_t g_dsi_dec_last_ticks = 0;
+std::uint32_t g_dsi_rel_cnt = 0;
+std::uint32_t g_dsi_aot_ok = 0;
+std::uint32_t g_dsi_aot_deopt = 0;
+std::uint32_t g_dsi_aot_state = 0;
+std::uint64_t g_dsi_lg_ticks = 0;
+std::uint64_t g_dsi_dr_ticks = 0;
+#endif
 namespace {
 bool variable_reference(const Instruction &ins) {
     return (ins.opcode() == Opcode::pop && ins.type1 != DataType::int16) ||
@@ -520,6 +533,9 @@ Program &LinkedPackage::program(const Package &package, std::size_t index) {
         std::fflush(stdout);
     }
 #endif
+#if REGML_DSI
+    const std::uint64_t dec_t0 = dsi_timer_ticks();
+#endif
     const auto bytes = package.code_bytes(code_index);
 #if REGML_DSI
     if (trace_big) {
@@ -563,6 +579,13 @@ Program &LinkedPackage::program(const Package &package, std::size_t index) {
     target = std::move(decoded);
     decoded_program_bytes += target.instructions.capacity() * sizeof(Instruction) +
                              target.index_by_word.capacity() * sizeof(std::uint32_t);
+#if REGML_DSI
+    const std::uint64_t dec_dt = dsi_timer_ticks() - dec_t0;
+    ++g_dsi_dec_cnt;
+    g_dsi_dec_ticks += dec_dt;
+    g_dsi_dec_last_code = static_cast<int>(code_index);
+    g_dsi_dec_last_ticks = dec_dt;
+#endif
     return target;
 }
 void LinkedPackage::release_program(std::size_t program_index) {
@@ -580,12 +603,15 @@ void LinkedPackage::release_programs(std::span<const std::size_t> active_program
         return;
 #if REGML_WII || REGML_DSI || REGML_LOW_MEMORY
 #if REGML_DSI
-    constexpr std::size_t retained_program_limit = 512 * 1024;
+    constexpr std::size_t retained_program_limit = 768 * 1024;
 #else
     constexpr std::size_t retained_program_limit = 1024 * 1024;
 #endif
     if (decoded_program_bytes <= retained_program_limit)
         return;
+#if REGML_DSI
+    ++g_dsi_rel_cnt;
+#endif
     std::array<std::size_t, 192> retained{};
     std::size_t retained_count = 0, retained_bytes = 0;
     auto retain = [&](std::size_t index, bool required) {

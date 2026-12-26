@@ -1355,6 +1355,24 @@ bool GameAssets::ensure_dsi_gpu_page(int page_id, std::uint64_t page_key, int &p
     }
     return false;
 }
+namespace {
+std::vector<std::uint16_t> s_dsi_tp_row_buf;
+std::vector<std::uint32_t> s_dsi_tp_accum;
+std::vector<std::uint16_t> s_dsi_tp_col_map;
+std::vector<std::uint16_t> s_dsi_tp_chunk_buf;
+std::vector<std::uint16_t> s_dsi_tp_row_buf2;
+std::vector<std::uint8_t> s_dsi_tp_row_bytes;
+
+void release_dsi_texpack_scratch() noexcept {
+    std::vector<std::uint16_t>().swap(s_dsi_tp_row_buf);
+    std::vector<std::uint32_t>().swap(s_dsi_tp_accum);
+    std::vector<std::uint16_t>().swap(s_dsi_tp_col_map);
+    std::vector<std::uint16_t>().swap(s_dsi_tp_chunk_buf);
+    std::vector<std::uint16_t>().swap(s_dsi_tp_row_buf2);
+    std::vector<std::uint8_t>().swap(s_dsi_tp_row_bytes);
+}
+} // namespace
+void dsi_gpu_evict_scratch() noexcept;
 bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                                                   int rx,
                                                   int ry,
@@ -1445,15 +1463,12 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                 } else {
                     return false;
                 }
-                static std::vector<std::uint16_t> row_buf;
-                row_buf.resize(static_cast<std::size_t>(rw));
-                static std::vector<std::uint32_t> accum;
+                s_dsi_tp_row_buf.resize(static_cast<std::size_t>(rw));
                 const std::uint32_t tw = static_cast<std::uint32_t>(target_w);
-                accum.assign(static_cast<std::size_t>(tw) * 5u, 0u);
-                static std::vector<std::uint16_t> col_map;
-                col_map.resize(static_cast<std::size_t>(rw));
+                s_dsi_tp_accum.assign(static_cast<std::size_t>(tw) * 5u, 0u);
+                s_dsi_tp_col_map.resize(static_cast<std::size_t>(rw));
                 for (int sx = 0; sx < rw; ++sx) {
-                    col_map[static_cast<std::size_t>(sx)] =
+                    s_dsi_tp_col_map[static_cast<std::size_t>(sx)] =
                         static_cast<std::uint16_t>(sx * target_w / rw);
                 }
                 out.assign(static_cast<std::size_t>(target_w) * static_cast<std::size_t>(target_h), 0u);
@@ -1462,29 +1477,28 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                         out.data() + static_cast<std::size_t>(dy) * static_cast<std::size_t>(target_w);
                     for (int dx = 0; dx < target_w; ++dx) {
                         const std::size_t ux = static_cast<std::size_t>(dx);
-                        const std::uint32_t cnt = accum[3u * tw + ux];
-                        const std::uint32_t tot = accum[4u * tw + ux];
+                        const std::uint32_t cnt = s_dsi_tp_accum[3u * tw + ux];
+                        const std::uint32_t tot = s_dsi_tp_accum[4u * tw + ux];
                         std::uint16_t p = 0;
                         if (cnt > 0u && cnt * 4u >= tot) {
-                            const std::uint32_t r = (accum[ux] + cnt / 2u) / cnt;
-                            const std::uint32_t g = (accum[tw + ux] + cnt / 2u) / cnt;
-                            const std::uint32_t b = (accum[2u * tw + ux] + cnt / 2u) / cnt;
+                            const std::uint32_t r = (s_dsi_tp_accum[ux] + cnt / 2u) / cnt;
+                            const std::uint32_t g = (s_dsi_tp_accum[tw + ux] + cnt / 2u) / cnt;
+                            const std::uint32_t b = (s_dsi_tp_accum[2u * tw + ux] + cnt / 2u) / cnt;
                             p = static_cast<std::uint16_t>((r & 31u) | ((g & 31u) << 5) |
                                                            ((b & 31u) << 10) | 0x8000u);
                         }
                         dst[dx] = p;
                     }
-                    std::fill(accum.begin(), accum.end(), 0u);
+                    std::fill(s_dsi_tp_accum.begin(), s_dsi_tp_accum.end(), 0u);
                 };
                 const std::uint64_t src_col_off = static_cast<std::uint64_t>(rx - rect_x) * 2ULL;
                 const std::uint64_t row_stride = static_cast<std::uint64_t>(rect_w) * 2ULL;
                 const bool exact_2x = (rw == target_w * 2) && (rh == target_h * 2);
                 const bool contiguous_rows = (rect_w == rw);
                 if (exact_2x && contiguous_rows) {
-                    static std::vector<std::uint16_t> chunk_buf;
                     constexpr int kChunkPairRows = 16; // 32 src rows at a time
                     const int chunk_src_rows = std::min(rh, kChunkPairRows * 2);
-                    chunk_buf.resize(static_cast<std::size_t>(chunk_src_rows) * static_cast<std::size_t>(rw));
+                    s_dsi_tp_chunk_buf.resize(static_cast<std::size_t>(chunk_src_rows) * static_cast<std::size_t>(rw));
                     const std::uint64_t start_off =
                         base + static_cast<std::uint64_t>(ry - rect_y) * row_stride + src_col_off;
                     if (std::fseek(s_texpack_file, static_cast<long>(start_off), SEEK_SET) != 0) {
@@ -1496,13 +1510,13 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                         const int pairs = std::min(kChunkPairRows, target_h - dy);
                         const std::size_t read_elems =
                             static_cast<std::size_t>(pairs * 2) * static_cast<std::size_t>(rw);
-                        if (std::fread(chunk_buf.data(), 2U, read_elems, s_texpack_file) != read_elems) {
+                        if (std::fread(s_dsi_tp_chunk_buf.data(), 2U, read_elems, s_texpack_file) != read_elems) {
                             out.clear();
                             return false;
                         }
                         for (int py = 0; py < pairs; ++py) {
-                            const std::uint16_t *r0 =
-                                chunk_buf.data() + static_cast<std::size_t>(py * 2) * static_cast<std::size_t>(rw);
+                            const std::uint16_t *r0 = s_dsi_tp_chunk_buf.data() +
+                                                      static_cast<std::size_t>(py * 2) * static_cast<std::size_t>(rw);
                             const std::uint16_t *r1 = r0 + static_cast<std::size_t>(rw);
                             std::uint16_t *dst =
                                 out.data() + static_cast<std::size_t>(dy + py) * static_cast<std::size_t>(target_w);
@@ -1554,7 +1568,7 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                             return false;
                         }
                     }
-                    if (std::fread(row_buf.data(), 2U, static_cast<std::size_t>(rw), s_texpack_file) !=
+                    if (std::fread(s_dsi_tp_row_buf.data(), 2U, static_cast<std::size_t>(rw), s_texpack_file) !=
                         static_cast<std::size_t>(rw)) {
                         out.clear();
                         return false;
@@ -1566,15 +1580,15 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                         next_off = std::numeric_limits<std::uint64_t>::max();
                     }
                     for (int sx = 0; sx < rw; ++sx) {
-                        const std::uint16_t p = row_buf[static_cast<std::size_t>(sx)];
-                        const std::size_t dx = col_map[static_cast<std::size_t>(sx)];
+                        const std::uint16_t p = s_dsi_tp_row_buf[static_cast<std::size_t>(sx)];
+                        const std::size_t dx = s_dsi_tp_col_map[static_cast<std::size_t>(sx)];
                         if ((p & 0x8000u) != 0u) {
-                            accum[dx] += (p & 31u);
-                            accum[tw + dx] += ((p >> 5) & 31u);
-                            accum[2u * tw + dx] += ((p >> 10) & 31u);
-                            accum[3u * tw + dx] += 1u;
+                            s_dsi_tp_accum[dx] += (p & 31u);
+                            s_dsi_tp_accum[tw + dx] += ((p >> 5) & 31u);
+                            s_dsi_tp_accum[2u * tw + dx] += ((p >> 10) & 31u);
+                            s_dsi_tp_accum[3u * tw + dx] += 1u;
                         }
-                        accum[4u * tw + dx] += 1u;
+                        s_dsi_tp_accum[4u * tw + dx] += 1u;
                     }
                 }
                 if (cur_dy >= 0) {
@@ -1615,24 +1629,23 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                 const int uw = std::min(rw, tw);
                 const int uh = std::min(rh, th);
                 out.resize(static_cast<std::size_t>(uw) * static_cast<std::size_t>(uh));
-                static std::vector<std::uint16_t> row_buf;
-                row_buf.resize(static_cast<std::size_t>(rw));
+                s_dsi_tp_row_buf2.resize(static_cast<std::size_t>(rw));
                 for (int dy = 0; dy < uh; ++dy) {
                     const int sy = (uh != rh) ? (dy * rh / uh) : dy;
                     const std::uint64_t row_off =
                         it->data_offset + static_cast<std::uint64_t>(sy) * static_cast<std::uint64_t>(rw) * 2ULL;
                     if (std::fseek(s_texpack_file, static_cast<long>(row_off), SEEK_SET) != 0 ||
-                        std::fread(row_buf.data(), 2U, static_cast<std::size_t>(rw), s_texpack_file) !=
+                        std::fread(s_dsi_tp_row_buf2.data(), 2U, static_cast<std::size_t>(rw), s_texpack_file) !=
                             static_cast<std::size_t>(rw)) {
                         out.clear();
                         return false;
                     }
                     std::uint16_t *dst = out.data() + static_cast<std::size_t>(dy) * static_cast<std::size_t>(uw);
                     if (uw == rw) {
-                        std::copy_n(row_buf.data(), uw, dst);
+                        std::copy_n(s_dsi_tp_row_buf2.data(), uw, dst);
                     } else {
                         for (int dx = 0; dx < uw; ++dx)
-                            dst[dx] = row_buf[static_cast<std::size_t>(dx * rw / uw)];
+                            dst[dx] = s_dsi_tp_row_buf2[static_cast<std::size_t>(dx * rw / uw)];
                     }
                 }
                 *out_w = uw;
@@ -1653,6 +1666,7 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                 std::tie(it->page, it->rx, it->ry, it->rw, it->rh) == key) {
                 if (std::fseek(s_texpack_file, static_cast<long>(it->data_offset), SEEK_SET) != 0 ||
                     std::fread(out.data(), 2U, out.size(), s_texpack_file) != out.size()) {
+                    std::clearerr(s_texpack_file);
                     out.clear();
                     return false;
                 }
@@ -1738,22 +1752,21 @@ bool GameAssets::read_dsi_texpack_region(int page_id,
         return false;
     try {
         out.resize(static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh));
-        static std::vector<std::uint8_t> row_bytes;
-        row_bytes.resize(static_cast<std::size_t>(rw) * 2U);
+        s_dsi_tp_row_bytes.resize(static_cast<std::size_t>(rw) * 2U);
         for (int row = 0; row < rh; ++row) {
             const std::uint64_t off =
                 tp_page.data_offset +
                 (static_cast<std::uint64_t>(ry + row) * tp_page.scaled_w + static_cast<std::uint64_t>(rx)) * 2ULL;
             s_texpack_stream.seekg(static_cast<std::streamoff>(off), std::ios::beg);
-            if (!s_texpack_stream.read(reinterpret_cast<char *>(row_bytes.data()),
-                                       static_cast<std::streamsize>(row_bytes.size()))) {
+            if (!s_texpack_stream.read(reinterpret_cast<char *>(s_dsi_tp_row_bytes.data()),
+                                       static_cast<std::streamsize>(s_dsi_tp_row_bytes.size()))) {
                 s_texpack_stream.clear();
                 out.clear();
                 return false;
             }
             std::uint32_t *dst = out.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(rw);
             for (int col = 0; col < rw; ++col) {
-                const std::uint16_t p = read_le16(row_bytes.data() + static_cast<std::size_t>(col) * 2U);
+                const std::uint16_t p = read_le16(s_dsi_tp_row_bytes.data() + static_cast<std::size_t>(col) * 2U);
                 const std::uint32_t r5 = p & 0x1fU;
                 const std::uint32_t g5 = (p >> 5) & 0x1fU;
                 const std::uint32_t b5 = (p >> 10) & 0x1fU;
@@ -2101,6 +2114,10 @@ void GameAssets::evict_cpu_caches() noexcept {
     std::vector<std::uint32_t>().swap(page_buffer_);
     std::vector<std::uint32_t>().swap(dsi_sub_pixels_);
     std::vector<std::uint16_t>().swap(dsi_sub_pixels_u16_);
+#if REGML_DSI
+    release_dsi_texpack_scratch();
+    dsi_gpu_evict_scratch();
+#endif
     for (auto &candidate : pages_) {
         if (!candidate.generated && !candidate.pixels.empty())
             std::vector<std::uint32_t>().swap(candidate.pixels);
@@ -4106,10 +4123,10 @@ struct DsiFastFontState {
     std::uint32_t cache_gen = 0;
     std::uint32_t evict_gen = 0;
     int gl_id = 0;
-    std::int32_t sx_q4 = 16;
-    std::int32_t sy_q4 = 16;
-    std::int32_t ox_q4 = 0;
-    std::int32_t oy_q4 = 0;
+    std::int32_t sx_q12 = 65536;
+    std::int32_t sy_q12 = 65536;
+    std::int32_t ox_q12 = 0;
+    std::int32_t oy_q12 = 0;
     double t_sx = -1.0;
     double t_sy = -1.0;
     double t_vx = 0.0;
@@ -4201,16 +4218,18 @@ void GameAssets::draw_text(Canvas &canvas,
                     static_cast<std::int32_t>(g.offset) * total_sx_q8;
                 const std::int32_t y_q8 =
                     dsi_fast_round_f(static_cast<float>(y) * s_dsi_fast_font.f_vsy_256 + s_dsi_fast_font.f_origin_y_256);
-                const std::int32_t w_q8 = static_cast<std::int32_t>(g.w) * total_sx_q8;
-                const std::int32_t h_q8 = static_cast<std::int32_t>(g.h) * total_sy_q8;
+                const std::int32_t min_w_q8 = std::max<std::int32_t>(256, canvas.width());
+                const std::int32_t min_h_q8 = std::max<std::int32_t>(256, (canvas.height() * 4 + 1) / 3);
+                const std::int32_t w_q8 = std::max<std::int32_t>(min_w_q8, static_cast<std::int32_t>(g.w) * total_sx_q8);
+                const std::int32_t h_q8 = std::max<std::int32_t>(min_h_q8, static_cast<std::int32_t>(g.h) * total_sy_q8);
                 const std::int16_t s0_q4 =
-                    static_cast<std::int16_t>(s_dsi_fast_font.ox_q4 + g.x * s_dsi_fast_font.sx_q4 + 1);
+                    static_cast<std::int16_t>(((s_dsi_fast_font.ox_q12 + g.x * s_dsi_fast_font.sx_q12 + 2048) >> 12) + 1);
                 const std::int16_t t0_q4 =
-                    static_cast<std::int16_t>(s_dsi_fast_font.oy_q4 + g.y * s_dsi_fast_font.sy_q4 + 1);
+                    static_cast<std::int16_t>(((s_dsi_fast_font.oy_q12 + g.y * s_dsi_fast_font.sy_q12 + 2048) >> 12) + 1);
                 const std::int16_t s1_q4 = static_cast<std::int16_t>(
-                    std::max<std::int32_t>(s0_q4, s_dsi_fast_font.ox_q4 + (g.x + g.w) * s_dsi_fast_font.sx_q4 - 1));
+                    std::max<std::int32_t>(s0_q4, ((s_dsi_fast_font.ox_q12 + (g.x + g.w) * s_dsi_fast_font.sx_q12 + 2048) >> 12) - 1));
                 const std::int16_t t1_q4 = static_cast<std::int16_t>(
-                    std::max<std::int32_t>(t0_q4, s_dsi_fast_font.oy_q4 + (g.y + g.h) * s_dsi_fast_font.sy_q4 - 1));
+                    std::max<std::int32_t>(t0_q4, ((s_dsi_fast_font.oy_q12 + (g.y + g.h) * s_dsi_fast_font.sy_q12 + 2048) >> 12) - 1));
                 unsigned tint = s_dsi_fast_font.last_tint;
                 if (color != s_dsi_fast_font.last_color) {
                     s_dsi_fast_font.last_color = color;
@@ -4332,6 +4351,7 @@ void GameAssets::draw_text(Canvas &canvas,
                             if (page_w <= 0 || page_h <= 0)
                                 (void)page_dimensions(atlas.page, page_w, page_h);
                             dsi_gpu_preload_font_rgb5a1(dsi_sub_pixels_u16_, font_upload_w, font_upload_h, active_key);
+                            std::vector<std::uint16_t>().swap(dsi_sub_pixels_u16_);
                         } else {
                             const auto &page = load_page(atlas.page);
                             page_w = page.width;
@@ -4407,66 +4427,69 @@ void GameAssets::draw_text(Canvas &canvas,
                 std::uint32_t evict_gen = 0;
                 int used_w = 0;
                 int used_h = 0;
-                std::int32_t sx_q4 = 16;
-                std::int32_t sy_q4 = 16;
-                std::int32_t ox_q4 = 0;
-                std::int32_t oy_q4 = 0;
+                std::int32_t sx_q12 = 65536;
+                std::int32_t sy_q12 = 65536;
+                std::int32_t ox_q12 = 0;
+                std::int32_t oy_q12 = 0;
             };
             static FontCacheEntry s_font_cache[4];
             const std::size_t cache_idx = static_cast<std::size_t>((active_key ^ (active_key >> 16)) & 3);
             auto &cached_entry = s_font_cache[cache_idx];
-            std::int32_t dsi_sx_q4, dsi_sy_q4, dsi_ox_q4, dsi_oy_q4;
+            std::int32_t dsi_sx_q12, dsi_sy_q12, dsi_ox_q12, dsi_oy_q12;
             if (cached_entry.key == active_key &&
                 cached_entry.evict_gen == g_dsi_evict_gen &&
                 cached_entry.used_w == dsi_tex.used_w &&
                 cached_entry.used_h == dsi_tex.used_h) {
-                dsi_sx_q4 = cached_entry.sx_q4;
-                dsi_sy_q4 = cached_entry.sy_q4;
-                dsi_ox_q4 = cached_entry.ox_q4;
-                dsi_oy_q4 = cached_entry.oy_q4;
+                dsi_sx_q12 = cached_entry.sx_q12;
+                dsi_sy_q12 = cached_entry.sy_q12;
+                dsi_ox_q12 = cached_entry.ox_q12;
+                dsi_oy_q12 = cached_entry.oy_q12;
             } else {
-                const float page_scale_x =
-                    (orig_w == page_w) ? 1.0f : static_cast<float>(page_w) / static_cast<float>(orig_w);
-                const float page_scale_y =
-                    (orig_h == page_h) ? 1.0f : static_cast<float>(page_h) / static_cast<float>(orig_h);
+                const double page_scale_x =
+                    (orig_w == page_w) ? 1.0 : static_cast<double>(page_w) / static_cast<double>(orig_w);
+                const double page_scale_y =
+                    (orig_h == page_h) ? 1.0 : static_cast<double>(page_h) / static_cast<double>(orig_h);
                 const int tex_src_w = use_font_subatlas ? atlas.w : page_w;
                 const int tex_src_h = use_font_subatlas ? atlas.h : page_h;
-                const float upload_scale_x =
+                const double upload_scale_x =
                     (tex_src_w > 0 && dsi_tex.used_w > 0)
-                        ? static_cast<float>(dsi_tex.used_w) / static_cast<float>(tex_src_w)
-                        : 1.0f;
-                const float upload_scale_y =
+                        ? static_cast<double>(dsi_tex.used_w) / static_cast<double>(tex_src_w)
+                        : 1.0;
+                const double upload_scale_y =
                     (tex_src_h > 0 && dsi_tex.used_h > 0)
-                        ? static_cast<float>(dsi_tex.used_h) / static_cast<float>(tex_src_h)
-                        : 1.0f;
-                const float dsi_scale_x = page_scale_x * upload_scale_x;
-                const float dsi_scale_y = page_scale_y * upload_scale_y;
-                const float dsi_frac_x = f.has_orig_atlas
-                                             ? (static_cast<float>(f.orig_atlas_x) * page_scale_x -
-                                                static_cast<float>(atlas.x))
-                                             : 0.0f;
-                const float dsi_frac_y = f.has_orig_atlas
-                                             ? (static_cast<float>(f.orig_atlas_y) * page_scale_y -
-                                                static_cast<float>(atlas.y))
-                                             : 0.0f;
-                const float dsi_atlas_x = use_font_subatlas ? 0.0f : static_cast<float>(atlas.x);
-                const float dsi_atlas_y = use_font_subatlas ? 0.0f : static_cast<float>(atlas.y);
-                dsi_sx_q4 = fast_round(dsi_scale_x * 16.0f);
-                dsi_sy_q4 = fast_round(dsi_scale_y * 16.0f);
-                dsi_ox_q4 = fast_round((dsi_atlas_x + dsi_frac_x) * upload_scale_x * 16.0f);
-                dsi_oy_q4 = fast_round((dsi_atlas_y + dsi_frac_y) * upload_scale_y * 16.0f);
+                        ? static_cast<double>(dsi_tex.used_h) / static_cast<double>(tex_src_h)
+                        : 1.0;
+                const double dsi_scale_x = page_scale_x * upload_scale_x;
+                const double dsi_scale_y = page_scale_y * upload_scale_y;
+                const double dsi_frac_x = f.has_orig_atlas
+                                              ? (static_cast<double>(f.orig_atlas_x) * page_scale_x -
+                                                 static_cast<double>(atlas.x))
+                                              : 0.0;
+                const double dsi_frac_y = f.has_orig_atlas
+                                              ? (static_cast<double>(f.orig_atlas_y) * page_scale_y -
+                                                 static_cast<double>(atlas.y))
+                                              : 0.0;
+                const double dsi_atlas_x = use_font_subatlas ? 0.0 : static_cast<double>(atlas.x);
+                const double dsi_atlas_y = use_font_subatlas ? 0.0 : static_cast<double>(atlas.y);
+                constexpr double kUvScaleQ12 = 16.0 * 4096.0;
+                dsi_sx_q12 = static_cast<std::int32_t>(std::llround(dsi_scale_x * kUvScaleQ12));
+                dsi_sy_q12 = static_cast<std::int32_t>(std::llround(dsi_scale_y * kUvScaleQ12));
+                dsi_ox_q12 =
+                    static_cast<std::int32_t>(std::llround((dsi_atlas_x + dsi_frac_x) * upload_scale_x * kUvScaleQ12));
+                dsi_oy_q12 =
+                    static_cast<std::int32_t>(std::llround((dsi_atlas_y + dsi_frac_y) * upload_scale_y * kUvScaleQ12));
                 cached_entry.key = active_key;
                 cached_entry.evict_gen = g_dsi_evict_gen;
                 cached_entry.used_w = dsi_tex.used_w;
                 cached_entry.used_h = dsi_tex.used_h;
-                cached_entry.sx_q4 = dsi_sx_q4;
-                cached_entry.sy_q4 = dsi_sy_q4;
-                cached_entry.ox_q4 = dsi_ox_q4;
-                cached_entry.oy_q4 = dsi_oy_q4;
+                cached_entry.sx_q12 = dsi_sx_q12;
+                cached_entry.sy_q12 = dsi_sy_q12;
+                cached_entry.ox_q12 = dsi_ox_q12;
+                cached_entry.oy_q12 = dsi_oy_q12;
             }
             if (dsi_tex.gl_id > 0) {
                 s_dsi_fast_font = {font, cache_generation_, g_dsi_evict_gen, dsi_tex.gl_id,
-                                   dsi_sx_q4, dsi_sy_q4, dsi_ox_q4, dsi_oy_q4};
+                                   dsi_sx_q12, dsi_sy_q12, dsi_ox_q12, dsi_oy_q12};
             }
             const int alpha_i = fast_round(static_cast<float>(alpha) * 255.0f);
             const std::uint8_t dsi_alpha8 = static_cast<std::uint8_t>(alpha_i < 0 ? 0 : (alpha_i > 255 ? 255 : alpha_i));
@@ -4495,6 +4518,8 @@ void GameAssets::draw_text(Canvas &canvas,
                     glyph_quad_count = 0;
                 }
             };
+            const std::int32_t min_w_q8 = std::max<std::int32_t>(256, canvas.width());
+            const std::int32_t min_h_q8 = std::max<std::int32_t>(256, (canvas.height() * 4 + 1) / 3);
             for (char raw : text) {
                 const auto ch = static_cast<unsigned char>(raw);
                 if (ch == '\n' || ch == '#') {
@@ -4514,14 +4539,16 @@ void GameAssets::draw_text(Canvas &canvas,
                         auto &q = s_glyph_quads[glyph_quad_count++];
                         q.x_q8 = base_x_q8 + (flx_i + g.offset) * total_sx_q8;
                         q.y_q8 = draw_y_q8;
-                        q.w_q8 = static_cast<std::int32_t>(g.w) * total_sx_q8;
-                        q.h_q8 = static_cast<std::int32_t>(g.h) * total_sy_q8;
-                        const std::int16_t s0_q4 = static_cast<std::int16_t>(dsi_ox_q4 + g.x * dsi_sx_q4 + 1);
-                        const std::int16_t t0_q4 = static_cast<std::int16_t>(dsi_oy_q4 + g.y * dsi_sy_q4 + 1);
+                        q.w_q8 = std::max<std::int32_t>(min_w_q8, static_cast<std::int32_t>(g.w) * total_sx_q8);
+                        q.h_q8 = std::max<std::int32_t>(min_h_q8, static_cast<std::int32_t>(g.h) * total_sy_q8);
+                        const std::int16_t s0_q4 =
+                            static_cast<std::int16_t>(((dsi_ox_q12 + g.x * dsi_sx_q12 + 2048) >> 12) + 1);
+                        const std::int16_t t0_q4 =
+                            static_cast<std::int16_t>(((dsi_oy_q12 + g.y * dsi_sy_q12 + 2048) >> 12) + 1);
                         const std::int16_t s1_q4 = static_cast<std::int16_t>(
-                            std::max<std::int32_t>(s0_q4, dsi_ox_q4 + (g.x + g.w) * dsi_sx_q4 - 1));
+                            std::max<std::int32_t>(s0_q4, ((dsi_ox_q12 + (g.x + g.w) * dsi_sx_q12 + 2048) >> 12) - 1));
                         const std::int16_t t1_q4 = static_cast<std::int16_t>(
-                            std::max<std::int32_t>(t0_q4, dsi_oy_q4 + (g.y + g.h) * dsi_sy_q4 - 1));
+                            std::max<std::int32_t>(t0_q4, ((dsi_oy_q12 + (g.y + g.h) * dsi_sy_q12 + 2048) >> 12) - 1));
                         q.s0_q4 = s0_q4;
                         q.t0_q4 = t0_q4;
                         q.s1_q4 = s1_q4;

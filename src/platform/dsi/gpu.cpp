@@ -41,6 +41,14 @@ struct AlignedScratchBuffer {
         std::free(raw);
     }
 
+    void release() noexcept {
+        std::free(raw);
+        raw = nullptr;
+        ptr = nullptr;
+        cap = 0;
+        len = 0;
+    }
+
     void reserve_exact(std::size_t count) noexcept {
         if (count <= cap) {
             return;
@@ -296,13 +304,17 @@ DTCM_DATA std::uint32_t s_bound_color = 0xFFFFFFFFu;
 DTCM_DATA bool s_in_quad_stream = false;
 std::vector<int> s_pending_delete_textures;
 std::vector<int> s_prev_delete_textures;
+AlignedScratchBuffer<std::uint16_t> s_upload_buf;
+AlignedScratchBuffer<std::uint16_t> s_pad_buf;
+AlignedScratchBuffer<std::uint8_t> s_auto_pal16_buf;
+AlignedScratchBuffer<std::uint8_t> s_rgb16_buf;
 
 [[maybe_unused]] [[nodiscard]] inline v16 to_v16_int(int coord) noexcept {
     return static_cast<v16>(std::clamp(coord << 5, -32768, 32767));
 }
 
 [[nodiscard]] inline v16 to_v16_q8(std::int32_t coord_q8) noexcept {
-    return static_cast<v16>(std::clamp<std::int32_t>(coord_q8 >> 3, -32768, 32767));
+    return static_cast<v16>(std::clamp<std::int32_t>((coord_q8 + 4) >> 3, -32768, 32767));
 }
 
 [[nodiscard]] inline v16 to_v16(float coord) noexcept {
@@ -697,7 +709,6 @@ bool upload_rgb5a1_texture(std::span<const std::uint32_t> pixels,
     glBindTexture(0, gl_id);
 
     const std::size_t total_src = pixels.size();
-    static AlignedScratchBuffer<std::uint16_t> buf;
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         const int used_w = (width > tex_w) ? tex_w : width;
@@ -714,11 +725,11 @@ bool upload_rgb5a1_texture(std::span<const std::uint32_t> pixels,
 
         const std::size_t tex_pixels = static_cast<std::size_t>(tex_w) * static_cast<std::size_t>(tex_h);
         if (used_w == tex_w && used_h == tex_h) {
-            buf.resize(tex_pixels);
+            s_upload_buf.resize(tex_pixels);
         } else {
-            buf.assign(tex_pixels, 0u);
+            s_upload_buf.assign(tex_pixels, 0u);
         }
-        if (buf.data() == nullptr) {
+        if (s_upload_buf.data() == nullptr) {
             break;
         }
         const bool resample_x = (used_w != width);
@@ -735,7 +746,8 @@ bool upload_rgb5a1_texture(std::span<const std::uint32_t> pixels,
             if (row_off >= total_src) {
                 break;
             }
-            std::uint16_t *dst_row = buf.data() + static_cast<std::size_t>(dy) * static_cast<std::size_t>(tex_w);
+            std::uint16_t *dst_row =
+                s_upload_buf.data() + static_cast<std::size_t>(dy) * static_cast<std::size_t>(tex_w);
             if (fast_bounds && row_off + static_cast<std::size_t>(left + used_w) <= total_src) {
                 const std::uint32_t *src_row = pixels.data() + row_off + static_cast<std::size_t>(left);
                 for (int dx = 0; dx < used_w; ++dx) {
@@ -758,18 +770,18 @@ bool upload_rgb5a1_texture(std::span<const std::uint32_t> pixels,
 
         const int size_x = to_ds_tex_size_enum(tex_w);
         const int size_y = to_ds_tex_size_enum(tex_h);
-        DC_FlushRange(buf.data(), tex_bytes);
-        int ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, buf.data());
+        DC_FlushRange(s_upload_buf.data(), tex_bytes);
+        int ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, s_upload_buf.data());
         if (ok == 0 && !s_pending_delete_textures.empty()) {
             glDeleteTextures(static_cast<int>(s_pending_delete_textures.size()), s_pending_delete_textures.data());
             s_pending_delete_textures.clear();
-            ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, buf.data());
+            ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, s_upload_buf.data());
         }
         for (int retry = 0; retry < 8 && ok == 0 && s_tex_lru_tail != kLruNull; ++retry) {
             if (!evict_one_stale_lru()) {
                 evict_one_lru(true);
             }
-            ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, buf.data());
+            ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, s_upload_buf.data());
         }
         if (ok != 0) {
             out_gl_id = gl_id;
@@ -1387,10 +1399,9 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
     }
 
     const std::uint16_t *upload_ptr = pixels.data();
-    static AlignedScratchBuffer<std::uint16_t> pad_buf;
     if (used_w != tex_w || used_h != tex_h || used_w != width || used_h != height) {
-        pad_buf.assign(static_cast<std::size_t>(tex_w) * static_cast<std::size_t>(tex_h), 0u);
-        if (pad_buf.data() == nullptr) {
+        s_pad_buf.assign(static_cast<std::size_t>(tex_w) * static_cast<std::size_t>(tex_h), 0u);
+        if (s_pad_buf.data() == nullptr) {
             glDeleteTextures(1, &gl_id);
             return;
         }
@@ -1399,7 +1410,7 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
         for (int dy = 0; dy < used_h; ++dy) {
             const int sy = resample_y ? static_cast<int>(div32(dy * height, used_h)) : dy;
             const std::uint16_t *src_row = pixels.data() + static_cast<std::size_t>(sy) * static_cast<std::size_t>(width);
-            std::uint16_t *dst_row = pad_buf.data() + static_cast<std::size_t>(dy) * static_cast<std::size_t>(tex_w);
+            std::uint16_t *dst_row = s_pad_buf.data() + static_cast<std::size_t>(dy) * static_cast<std::size_t>(tex_w);
             if (!resample_x) {
                 std::copy_n(src_row, used_w, dst_row);
             } else {
@@ -1408,7 +1419,7 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
                 }
             }
         }
-        upload_ptr = pad_buf.data();
+        upload_ptr = s_pad_buf.data();
     }
 
     const int size_x = to_ds_tex_size_enum(tex_w);
@@ -1465,15 +1476,14 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
         if (fits_pal16) {
             const std::size_t pal_tex_bytes =
                 (static_cast<std::size_t>(tex_w) * static_cast<std::size_t>(tex_h)) / 2u;
-            static AlignedScratchBuffer<std::uint8_t> auto_pal16_buf;
-            auto_pal16_buf.assign(pal_tex_bytes, 0u);
-            if (auto_pal16_buf.data() != nullptr) {
+            s_auto_pal16_buf.assign(pal_tex_bytes, 0u);
+            if (s_auto_pal16_buf.data() != nullptr) {
                 const std::size_t dst_stride = static_cast<std::size_t>(tex_w) / 2u;
                 last_c = 0;
                 last_idx = 0;
                 for (int y = 0; y < used_h; ++y) {
                     const std::uint16_t *src_row = upload_ptr + static_cast<std::size_t>(y) * row_stride;
-                    std::uint8_t *dst_row = auto_pal16_buf.data() + static_cast<std::size_t>(y) * dst_stride;
+                    std::uint8_t *dst_row = s_auto_pal16_buf.data() + static_cast<std::size_t>(y) * dst_stride;
                     for (int x = 0; x < used_w; ++x) {
                         const std::uint16_t p = src_row[x];
                         if ((p & 0x8000u) == 0u) {
@@ -1508,22 +1518,22 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
                         evict_one_lru();
                     }
                 }
-                DC_FlushRange(auto_pal16_buf.data(), pal_tex_bytes);
+                DC_FlushRange(s_auto_pal16_buf.data(), pal_tex_bytes);
                 int ok_pal = glTexImage2D(0, 0, GL_RGB16, size_x, size_y, 0,
-                                          TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT, auto_pal16_buf.data());
+                                          TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT, s_auto_pal16_buf.data());
                 if (ok_pal == 0 && !s_pending_delete_textures.empty()) {
                     glDeleteTextures(static_cast<int>(s_pending_delete_textures.size()),
                                      s_pending_delete_textures.data());
                     s_pending_delete_textures.clear();
                     ok_pal = glTexImage2D(0, 0, GL_RGB16, size_x, size_y, 0,
-                                          TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT, auto_pal16_buf.data());
+                                          TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT, s_auto_pal16_buf.data());
                 }
                 for (int retry = 0; retry < 8 && ok_pal == 0 && s_tex_lru_tail != kLruNull; ++retry) {
                     if (!evict_one_stale_lru()) {
                         evict_one_lru(true);
                     }
                     ok_pal = glTexImage2D(0, 0, GL_RGB16, size_x, size_y, 0,
-                                          TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT, auto_pal16_buf.data());
+                                          TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT, s_auto_pal16_buf.data());
                 }
                 if (ok_pal != 0) {
                     DC_FlushRange(pal16, sizeof(pal16));
@@ -1597,9 +1607,8 @@ void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
         }
     }
 
-    static AlignedScratchBuffer<std::uint8_t> rgb16_buf;
-    rgb16_buf.assign(tex_bytes, 0u);
-    if (rgb16_buf.data() == nullptr) {
+    s_rgb16_buf.assign(tex_bytes, 0u);
+    if (s_rgb16_buf.data() == nullptr) {
         glDeleteTextures(1, &gl_id);
         dsi_gpu_preload_rgb5a1(pixels, width, height, key);
         return;
@@ -1608,7 +1617,7 @@ void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
     for (int y = 0; y < height; ++y) {
         const std::uint16_t *src_row =
             pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
-        std::uint8_t *dst_row = rgb16_buf.data() + static_cast<std::size_t>(y) * row_bytes;
+        std::uint8_t *dst_row = s_rgb16_buf.data() + static_cast<std::size_t>(y) * row_bytes;
         for (int x = 0; x < width; ++x) {
             const std::uint16_t p = src_row[x];
             if ((p & 0x8000u) == 0u) {
@@ -1631,16 +1640,17 @@ void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
     };
     const int size_x = to_ds_tex_size_enum(tex_w);
     const int size_y = to_ds_tex_size_enum(tex_h);
-    DC_FlushRange(rgb16_buf.data(), tex_bytes);
+    DC_FlushRange(s_rgb16_buf.data(), tex_bytes);
     int ok = glTexImage2D(0, 0, GL_RGB16, size_x, size_y, 0, TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT,
-                          rgb16_buf.data());
+                          s_rgb16_buf.data());
     for (int retry = 0; retry < 8 && ok == 0 && s_tex_lru_tail != kLruNull; ++retry) {
         if (!evict_one_stale_lru()) {
             evict_one_lru(true);
         }
         ok = glTexImage2D(0, 0, GL_RGB16, size_x, size_y, 0, TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT,
-                          rgb16_buf.data());
+                          s_rgb16_buf.data());
     }
+    s_rgb16_buf.release();
     if (ok == 0) {
         glDeleteTextures(1, &gl_id);
         dsi_gpu_preload_rgb5a1(pixels, width, height, key);
@@ -1655,6 +1665,13 @@ void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
     glColorTableEXT(0, 0, 16, 0, 0, kFontPal16);
 
     insert_tex_slot(key, gl_id, tex_w, tex_h, width, height, width, height, tex_bytes, true);
+}
+
+void dsi_gpu_evict_scratch() noexcept {
+    s_upload_buf.release();
+    s_pad_buf.release();
+    s_auto_pal16_buf.release();
+    s_rgb16_buf.release();
 }
 
 std::uint32_t dsi_gpu_evict_generation() noexcept {

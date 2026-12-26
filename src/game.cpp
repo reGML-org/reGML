@@ -4636,27 +4636,36 @@ struct GameSession::Impl {
             std::int32_t ri = 0;
             bool ok = true;
             switch (op) {
-            case Opcode::add: {
-                const std::int64_t s = static_cast<std::int64_t>(ia) + ib;
-                if (s >= INT32_MIN && s <= INT32_MAX) ri = static_cast<std::int32_t>(s);
-                else ok = false;
+            case Opcode::add:
+                ok = !__builtin_add_overflow(ia, ib, &ri);
                 break;
-            }
-            case Opcode::sub: {
-                const std::int64_t s = static_cast<std::int64_t>(ia) - ib;
-                if (s >= INT32_MIN && s <= INT32_MAX) ri = static_cast<std::int32_t>(s);
-                else ok = false;
+            case Opcode::sub:
+                ok = !__builtin_sub_overflow(ia, ib, &ri);
                 break;
-            }
-            case Opcode::mul: {
-                const std::int64_t s = static_cast<std::int64_t>(ia) * ib;
-                if (s >= INT32_MIN && s <= INT32_MAX) ri = static_cast<std::int32_t>(s);
-                else ok = false;
+            case Opcode::mul:
+                ok = !__builtin_mul_overflow(ia, ib, &ri);
                 break;
-            }
             case Opcode::div:
-                if (ib != 0 && !(ia == INT32_MIN && ib == -1) && (ia % ib) == 0) ri = ia / ib;
-                else ok = false;
+                if (ib == 2) {
+                    if ((ia & 1) == 0) {
+                        ri = ia >> 1;
+                    } else {
+                        const double dr = static_cast<double>(ia) * 0.5;
+                        *out = regml::bit_cast<std::uint64_t>(dr);
+                        return 1;
+                    }
+                } else if (ib != 0 && !(ia == INT32_MIN && ib == -1)) {
+                    const std::int32_t q = ia / ib;
+                    if (q * ib == ia) {
+                        ri = q;
+                    } else {
+                        const double dr = static_cast<double>(ia) / static_cast<double>(ib);
+                        *out = regml::bit_cast<std::uint64_t>(dr);
+                        return 1;
+                    }
+                } else {
+                    ok = false;
+                }
                 break;
             case Opcode::rem:
                 if (ib == 0) return 0;
@@ -8137,11 +8146,19 @@ struct GameSession::Impl {
                                             }
                                         }
                                         if (target.builtin == &Impl::builtin_fast_random) {
+                                            const std::uint64_t raw0 = args[0];
+                                            if (raw0 == (std::uint64_t{0xFFF80001u} << 32)) {
+                                                *out = raw0;
+                                                return 1;
+                                            }
                                             const double max_v = value_number(a0);
-                                            const double u = static_cast<double>(e.impl->random()) /
-                                                             (static_cast<double>(std::mt19937::max()) + 1.0);
                                             release_arg(&args[0]);
-                                            new (out) Value(max_v * u);
+                                            if (max_v == 0.0) {
+                                                *out = std::uint64_t{0xFFF80001u} << 32;
+                                                return 1;
+                                            }
+                                            const double u = static_cast<double>(e.impl->random()) * 0x1p-32;
+                                            *out = regml::bit_cast<std::uint64_t>(max_v * u);
                                             return 1;
                                         }
                                         if (target.builtin == &Impl::builtin_fast_abs &&
@@ -8221,8 +8238,10 @@ struct GameSession::Impl {
                                         return 0;
                                     }
                                     for (std::uint32_t k = 0; k < addr_argc; ++k) {
-                                        reinterpret_cast<Value *>(&base[k])->~Value();
-                                        new (&base[k]) Value();
+                                        if (static_cast<std::uint32_t>(base[k] >> 32) >= 0xFFF90000u) {
+                                            reinterpret_cast<Value *>(&base[k])->~Value();
+                                            new (&base[k]) Value();
+                                        }
                                     }
                                     const int sc = scope_number(scope_v);
                                     if (sc == -9)
@@ -8277,10 +8296,13 @@ struct GameSession::Impl {
                                         }
                                         const auto it = store->find(name);
                                         if (it != store->end() && it->second.is_array() && arr_i >= 0) {
-                                            auto arr_p = value_get_if<ArrayPtr>(&it->second); auto arr = arr_p ? *arr_p : ArrayPtr{};
-                                            if (arr) {
-                                                if (const auto *found_el = arr->elements.find(arr_i)) {
-                                                    new (out) Value(*found_el);
+                                            if (const auto arr_p = value_get_if<ArrayPtr>(&it->second); arr_p && *arr_p) {
+                                                if (const auto *found_el = (*arr_p)->elements.find(arr_i)) {
+                                                    const std::uint64_t raw = *reinterpret_cast<const std::uint64_t *>(found_el);
+                                                    if (static_cast<std::uint32_t>(raw >> 32) < 0xFFF90000u)
+                                                        *out = raw;
+                                                    else
+                                                        new (out) Value(*found_el);
                                                     return 1;
                                                 }
                                             }
@@ -8442,6 +8464,8 @@ struct GameSession::Impl {
                                         ++ec;
                                         e.other_cur = e.self_cur;
                                         e.self_cur = env.choices[0];
+                                        ctx->self_store = e.self_cur ? &e.self_cur->vars : nullptr;
+                                        ctx->self_gen_ptr = e.self_cur ? e.self_cur->vars.generation_ptr() : nullptr;
                                         *out_skip = 0;
                                     }
                                     return 1;
@@ -8461,10 +8485,14 @@ struct GameSession::Impl {
                                     auto &env = envs[ec - 1];
                                     if (!ins.environment_exit() && ++env.index < env.choices.size()) {
                                         e.self_cur = env.choices[env.index];
+                                        ctx->self_store = e.self_cur ? &e.self_cur->vars : nullptr;
+                                        ctx->self_gen_ptr = e.self_cur ? e.self_cur->vars.generation_ptr() : nullptr;
                                         *out_again = 1;
                                     } else {
                                         e.self_cur = env.saved;
                                         e.other_cur = env.saved_other;
+                                        ctx->self_store = e.self_cur ? &e.self_cur->vars : nullptr;
+                                        ctx->self_gen_ptr = e.self_cur ? e.self_cur->vars.generation_ptr() : nullptr;
                                         --ec;
                                         env.choices.clear();
                                         if (env.choices.capacity() > 256)
@@ -8480,12 +8508,22 @@ struct GameSession::Impl {
                             };
                             return t;
                         }();
+                        static_assert(sizeof(Instruction) == 24);
+                        static_assert(offsetof(Instruction, symbol_id) == 16);
                         aot::AotCtx aot_ctx{};
                         aot_ctx.local_slots = reinterpret_cast<std::uint64_t *>(scratch.local_slots);
                         aot_ctx.local_present = scratch.local_slot_present;
                         aot_ctx.gml_pc = 0;
                         aot_ctx.budget = static_cast<std::uint32_t>(event_budget);
                         aot_ctx.env = &aot_env;
+                        aot_ctx.insns = program.instructions.data();
+                        aot_ctx.var_cache = scratch.variable_cache;
+                        aot_ctx.var_cache_gen = scratch.variable_cache_generation;
+                        aot_ctx.engine_gen_ptr = engine.generation_ptr();
+                        aot_ctx.self_store = self ? &self->vars : nullptr;
+                        aot_ctx.self_gen_ptr = self ? self->vars.generation_ptr() : nullptr;
+                        aot_ctx.global_store = &globals;
+                        aot_ctx.global_gen_ptr = globals.generation_ptr();
                         const std::uint32_t aot_res = aot_entry->fn(&kHost, &aot_ctx, 0);
                         if (aot_res == aot::kDone) {
                             while (scratch.environment_count > aot_env.saved_env_count) {

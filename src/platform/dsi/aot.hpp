@@ -20,7 +20,7 @@ struct DsiAotEntryRuntime {
     std::uint16_t debug_first = 0;
     std::uint16_t debug_count = 0;
     std::uint16_t compiled_ops = 0;
-    mutable std::uint8_t hash_state = 0; // 0=unchecked, 1=ok, 2=mismatch
+    mutable std::uint8_t hash_state = 0;
 };
 
 class DsiAotRuntime {
@@ -30,8 +30,6 @@ class DsiAotRuntime {
     DsiAotRuntime(const DsiAotRuntime &) = delete;
     DsiAotRuntime &operator=(const DsiAotRuntime &) = delete;
 
-    // Loads regml-code.bin beside data.win if present and valid.
-    // Never fails boot: returns false and leaves normal VM active on any mismatch.
     bool load(const std::filesystem::path &package_path, std::uint32_t data_win_size);
     void unload() noexcept;
 
@@ -41,7 +39,6 @@ class DsiAotRuntime {
 
     [[nodiscard]] const DsiAotEntryRuntime *find_entry(std::uint32_t code_id) const noexcept;
 
-    // Lazily reads cold DebugMap from SD only when formatting a real error or crash.
     std::string format_deopt_detail(const DsiAotEntryRuntime &entry,
                                     std::uint32_t gml_pc,
                                     std::uint8_t reason) const;

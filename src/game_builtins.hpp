@@ -274,178 +274,160 @@
         builtin_current_canvas().color(previous_color);
         builtin_current_canvas().alpha(previous_alpha);
     }
-    Value builtin_h_game_change(std::string_view, std::span<const Value> args, const InstancePtr &,
-                            const InstancePtr &, const StructPtr &) {
-    auto to_lower = [](std::string s) {
-        for (char &ch : s)
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        return s;
-    };
-    auto strip_query_and_switches = [](std::string s) {
-        if (const auto q = s.find('?'); q != std::string::npos)
-            s.erase(q);
-        for (const char *tok : {" -game", " launcher", " switch"}) {
-            std::string low_s = s;
-            for (char &c : low_s)
-                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (const auto pos = low_s.find(tok); pos != std::string::npos && pos > 0)
-                s.erase(pos);
+Value builtin_h_game_change(std::string_view, std::span<const Value> args, const InstancePtr &,
+                                const InstancePtr &, const StructPtr &) {
+#if REGML_DSI
+        std::string req;
+        for (const auto &a : args) {
+            if (!req.empty()) req += " | ";
+            req += value_text(a);
         }
-        return s;
-    };
-    auto clean_path = [&](std::string path) {
-        path = strip_query_and_switches(std::move(path));
-        const auto first = path.find_first_not_of(" \t\r\n\"'");
-        if (first == std::string::npos)
-            return std::string{};
-        path.erase(0, first);
-        const auto last = path.find_last_not_of(" \t\r\n\"'");
-        path.resize(last + 1);
-        if (to_lower(path).starts_with("rom:"))
-            path.erase(0, 4);
-        if (to_lower(path).starts_with("-game")) {
-            path.erase(0, 5);
-            const auto start = path.find_first_not_of(" \t");
-            if (start == std::string::npos)
-                return std::string{};
-            path.erase(0, start);
+        const auto q = req.find('?');
+        const std::string_view head = q == std::string::npos ? std::string_view(req) : std::string_view(req).substr(0, q);
+        const std::filesystem::path base = game_dir.empty() ? std::filesystem::current_path() : game_dir;
+        for (const auto &p : {base / head / "data.win", base.parent_path() / head / "data.win",
+                              base / "chapter1_windows/data.win", base.parent_path() / "chapter1_windows/data.win"}) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(p, ec) && !ec) {
+                pending_game_change = p;
+                throw GameChangeRequested{};
+            }
         }
-        while (!path.empty() && (path.back() == '"' || path.back() == '\'' || path.back() == ')' ||
-                                 path.back() == ',' || path.back() == ' '))
-            path.pop_back();
-        return path;
-    };
-
-    std::string request;
-    std::vector<std::string> values;
-    values.reserve(args.size());
-    for (const auto &arg : args) {
-        values.push_back(value_text(arg));
-        if (!request.empty())
-            request += " | ";
-        request += values.back();
-    }
-
-    std::vector<std::filesystem::path> roots;
-    auto add_root = [&](std::filesystem::path r) {
-        if (r.empty())
-            return;
-        r = r.lexically_normal();
-        if (std::find(roots.begin(), roots.end(), r) == roots.end())
-            roots.push_back(std::move(r));
-    };
-    auto base = game_dir.empty() ? std::filesystem::current_path() : game_dir;
-    add_root(base);
-    if (!base.parent_path().empty())
-        add_root(base.parent_path());
-    if (to_lower(base.filename().string()).starts_with("chapter") && !base.parent_path().empty())
-        base = base.parent_path();
-    add_root(base);
-
-    const auto norm_pkg = package_path.lexically_normal();
-    std::vector<std::filesystem::path> candidates;
-    auto add_candidate = [&](const std::filesystem::path &rel_or_path) {
-        if (rel_or_path.empty())
-            return;
-        auto push_norm = [&](std::filesystem::path p) {
-            p = p.lexically_normal();
-            if (p != norm_pkg && std::find(candidates.begin(), candidates.end(), p) == candidates.end())
-                candidates.push_back(std::move(p));
+        throw Error(ErrorKind::io, "game_change package not found for " + req);
+#else
+        auto to_lower = [](std::string s) {
+            for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            return s;
         };
-        if (rel_or_path.is_absolute()) {
-            push_norm(rel_or_path);
-            const std::filesystem::path stripped = rel_or_path.relative_path();
-            for (const auto &r : roots)
-                push_norm(r / stripped);
-        } else {
-            for (const auto &r : roots)
-                push_norm(r / rel_or_path);
+        auto strip_query_and_switches = [&](std::string s) {
+            if (const auto q = s.find('?'); q != std::string::npos) s.erase(q);
+            for (const char *tok : {" -game", " launcher", " switch"}) {
+                const std::string low_s = to_lower(s);
+                if (const auto pos = low_s.find(tok); pos != std::string::npos && pos > 0) s.erase(pos);
+            }
+            return s;
+        };
+        auto clean_path = [&](std::string path) {
+            path = strip_query_and_switches(std::move(path));
+            const auto first = path.find_first_not_of(" \t\r\n\"'");
+            if (first == std::string::npos) return std::string{};
+            path.erase(0, first);
+            const auto last = path.find_last_not_of(" \t\r\n\"'");
+            path.resize(last + 1);
+            if (to_lower(path).starts_with("rom:")) path.erase(0, 4);
+            if (to_lower(path).starts_with("-game")) {
+                path.erase(0, 5);
+                const auto start = path.find_first_not_of(" \t");
+                if (start == std::string::npos) return std::string{};
+                path.erase(0, start);
+            }
+            while (!path.empty() && (path.back() == '"' || path.back() == '\'' || path.back() == ')' ||
+                                     path.back() == ',' || path.back() == ' '))
+                path.pop_back();
+            return path;
+        };
+        std::string request;
+        std::vector<std::string> values;
+        values.reserve(args.size());
+        for (const auto &arg : args) {
+            values.push_back(value_text(arg));
+            if (!request.empty()) request += " | ";
+            request += values.back();
         }
-    };
-
-    std::optional<std::filesystem::path> working_directory;
-    std::optional<std::filesystem::path> launch_package;
-    std::optional<unsigned> chapter;
-
-    for (const auto &value : values) {
-        const std::string cleaned = clean_path(value);
-        const std::string lower = to_lower(cleaned);
-        if (const auto marker = lower.find("chapter"); marker != std::string::npos) {
-            std::size_t end = cleaned.find_first_of(" \t\r\n\"'?", marker);
-            if (end == std::string::npos)
-                end = cleaned.size();
-            std::string chapter_path = clean_path(cleaned.substr(marker, end - marker));
-            const auto digit = chapter_path.find_first_of("0123456789");
-            if (digit != std::string::npos && !chapter)
-                chapter = static_cast<unsigned>(chapter_path[digit] - '0');
-            if (!chapter_path.empty()) {
-                std::filesystem::path requested_path(chapter_path);
-                add_candidate(requested_path);
-                add_candidate(to_lower(chapter_path));
-                if (requested_path.has_extension()) {
-                    working_directory = requested_path.parent_path();
-                } else {
-                    add_candidate(requested_path / "data.win");
-                    add_candidate(requested_path / "game.win");
-                    add_candidate(std::filesystem::path(to_lower(chapter_path)) / "data.win");
-                    working_directory = requested_path;
+        std::vector<std::filesystem::path> roots;
+        auto add_root = [&](std::filesystem::path r) {
+            if (r.empty()) return;
+            r = r.lexically_normal();
+            if (std::find(roots.begin(), roots.end(), r) == roots.end()) roots.push_back(std::move(r));
+        };
+        auto base = game_dir.empty() ? std::filesystem::current_path() : game_dir;
+        add_root(base);
+        if (!base.parent_path().empty()) add_root(base.parent_path());
+        if (to_lower(base.filename().string()).starts_with("chapter") && !base.parent_path().empty())
+            base = base.parent_path();
+        add_root(base);
+        const auto norm_pkg = package_path.lexically_normal();
+        std::vector<std::filesystem::path> candidates;
+        auto add_candidate = [&](const std::filesystem::path &rel_or_path) {
+            if (rel_or_path.empty()) return;
+            auto push_norm = [&](std::filesystem::path p) {
+                p = p.lexically_normal();
+                if (p != norm_pkg && std::find(candidates.begin(), candidates.end(), p) == candidates.end())
+                    candidates.push_back(std::move(p));
+            };
+            if (rel_or_path.is_absolute()) {
+                push_norm(rel_or_path);
+                for (const auto &r : roots) push_norm(r / rel_or_path.relative_path());
+            } else {
+                for (const auto &r : roots) push_norm(r / rel_or_path);
+            }
+        };
+        std::optional<std::filesystem::path> working_directory, launch_package;
+        std::optional<unsigned> chapter;
+        for (const auto &value : values) {
+            const std::string cleaned = clean_path(value), lower = to_lower(cleaned);
+            if (const auto marker = lower.find("chapter"); marker != std::string::npos) {
+                std::size_t end = cleaned.find_first_of(" \t\r\n\"'?", marker);
+                if (end == std::string::npos) end = cleaned.size();
+                std::string chapter_path = clean_path(cleaned.substr(marker, end - marker));
+                const auto digit = chapter_path.find_first_of("0123456789");
+                if (digit != std::string::npos && !chapter) chapter = static_cast<unsigned>(chapter_path[digit] - '0');
+                if (!chapter_path.empty()) {
+                    std::filesystem::path requested_path(chapter_path);
+                    add_candidate(requested_path);
+                    add_candidate(to_lower(chapter_path));
+                    if (requested_path.has_extension()) working_directory = requested_path.parent_path();
+                    else {
+                        add_candidate(requested_path / "data.win");
+                        add_candidate(requested_path / "game.win");
+                        add_candidate(std::filesystem::path(to_lower(chapter_path)) / "data.win");
+                        working_directory = requested_path;
+                    }
+                }
+            } else if (!cleaned.empty() && !working_directory) working_directory = std::filesystem::path(cleaned);
+            if (lower.find("-game") != std::string::npos) {
+                std::string pkg = clean_path(cleaned.substr(lower.find("-game")));
+                if (!pkg.empty()) {
+                    if (const auto sp = pkg.find_first_of(" \t\r\n"); sp != std::string::npos) pkg.resize(sp);
+                    launch_package = std::filesystem::path(pkg);
+                    add_candidate(*launch_package);
+                    add_candidate(to_lower(pkg));
                 }
             }
-        } else if (!cleaned.empty() && !working_directory) {
-            working_directory = std::filesystem::path(cleaned);
         }
-        if (lower.find("-game") != std::string::npos) {
-            const auto gpos = lower.find("-game");
-            std::string pkg = clean_path(cleaned.substr(gpos));
-            if (!pkg.empty()) {
-                const auto sp = pkg.find_first_of(" \t\r\n");
-                if (sp != std::string::npos)
-                    pkg.resize(sp);
-                launch_package = std::filesystem::path(pkg);
-                add_candidate(*launch_package);
-                add_candidate(to_lower(pkg));
+        if (working_directory) {
+            const auto pkg_name = launch_package ? launch_package->filename() : std::filesystem::path("data.win");
+            add_candidate(*working_directory / pkg_name);
+            add_candidate(*working_directory / "data.win");
+        }
+        if (chapter) {
+            const std::string num = std::to_string(*chapter);
+            for (const char *prefix : {"chapter", "CHAPTER"})
+                for (const char *suffix : {"_windows", "_WINDOWS", "_switch", "_mac", "_ps4", "_ps5", ""}) {
+                    const std::filesystem::path dir(std::string(prefix) + num + suffix);
+                    add_candidate(dir / "data.win");
+                    add_candidate(dir / "game.win");
+                }
+        }
+        std::error_code error;
+        const auto target = std::find_if(candidates.begin(), candidates.end(), [&](const auto &path) {
+            error.clear();
+            return std::filesystem::is_regular_file(path, error) && !error;
+        });
+        if (target == candidates.end()) {
+            std::string tried;
+            for (const auto &c : candidates) {
+                if (!tried.empty()) tried += ", ";
+                tried += c.string();
             }
+            throw Error(ErrorKind::io, "game_change package not found for " + request + " (tried: " + tried + ")");
         }
-    }
-
-    if (working_directory) {
-        const auto pkg_name = launch_package ? launch_package->filename() : std::filesystem::path("data.win");
-        add_candidate(*working_directory / pkg_name);
-        add_candidate(*working_directory / "data.win");
-    }
-    if (chapter) {
-        const std::string num = std::to_string(*chapter);
-        for (const char *prefix : {"chapter", "CHAPTER"}) {
-            for (const char *suffix : {"_windows", "_WINDOWS", "_switch", "_mac", "_ps4", "_ps5", ""}) {
-                const std::filesystem::path dir(std::string(prefix) + num + suffix);
-                add_candidate(dir / "data.win");
-                add_candidate(dir / "game.win");
-            }
-        }
-    }
-
-    std::error_code error;
-    const auto target = std::find_if(candidates.begin(), candidates.end(), [&](const auto &path) {
-        error.clear();
-        return std::filesystem::is_regular_file(path, error) && !error;
-    });
-    if (target == candidates.end()) {
-#if !REGML_DSI
-        std::string tried;
-        for (const auto &c : candidates) {
-            if (!tried.empty())
-                tried += ", ";
-            tried += c.string();
-        }
-        throw Error(ErrorKind::io, "game_change package not found for " + request + " (tried: " + tried + ")");
-#else
-        throw Error(ErrorKind::io, "game_change package not found for " + request);
+        pending_game_change = *target;
+        throw GameChangeRequested{};
 #endif
-    }
-    pending_game_change = *target;
-    throw GameChangeRequested{};
-}
-    REGML_TWL Value builtin_h_tilemap_get_cell_at_pixel(std::string_view name, std::span<const Value> args,
+    }    
+
+REGML_TWL Value builtin_h_tilemap_get_cell_at_pixel(std::string_view name, std::span<const Value> args,
                                               const InstancePtr &, const InstancePtr &, const StructPtr &) {
         auto *layer = builtin_find_tilemap_layer(static_cast<int>(builtin_n(name, args, 0)));
         if (!layer || layer->tile_width <= 0 || layer->tile_height <= 0)

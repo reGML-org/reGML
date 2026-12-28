@@ -277,21 +277,17 @@
     Value builtin_h_game_change(std::string_view, std::span<const Value> args, const InstancePtr &,
                             const InstancePtr &, const StructPtr &) {
     auto to_lower = [](std::string s) {
-        for (unsigned char &ch : s)
-            ch = static_cast<unsigned char>(std::tolower(ch));
+        for (char &ch : s)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         return s;
     };
     auto strip_query_and_switches = [](std::string s) {
         if (const auto q = s.find('?'); q != std::string::npos)
             s.erase(q);
-        // Trim trailing launcher switch noise while keeping the path prefix.
         for (const char *tok : {" -game", " launcher", " switch"}) {
-            const std::string low_s = [s]() {
-                std::string r = s;
-                for (unsigned char &c : r)
-                    c = static_cast<unsigned char>(std::tolower(c));
-                return r;
-            }();
+            std::string low_s = s;
+            for (char &c : low_s)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (const auto pos = low_s.find(tok); pos != std::string::npos && pos > 0)
                 s.erase(pos);
         }

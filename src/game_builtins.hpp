@@ -430,6 +430,7 @@
         return std::filesystem::is_regular_file(path, error) && !error;
     });
     if (target == candidates.end()) {
+#if !REGML_DSI
         std::string tried;
         for (const auto &c : candidates) {
             if (!tried.empty())
@@ -437,6 +438,9 @@
             tried += c.string();
         }
         throw Error(ErrorKind::io, "game_change package not found for " + request + " (tried: " + tried + ")");
+#else
+        throw Error(ErrorKind::io, "game_change package not found for " + request);
+#endif
     }
     pending_game_change = *target;
     throw GameChangeRequested{};

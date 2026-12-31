@@ -9939,6 +9939,10 @@ struct GameSession::Impl {
                             } else if (cached_store_target) {
                                 destination_pointer = lookup_or_create_store_var(
                                     static_cast<std::uint32_t>(id), store, store_inst, true,
+                                    store_inst != nullptr);
+                            } else if (store == &locals) {
+#if REGML_WIIU
+                                if (code == 44 && pc == 24)
                                     wiiu_load_trace("local-store.insert.begin");
 #endif
                                 destination_pointer = &store->try_emplace(name).first->second;

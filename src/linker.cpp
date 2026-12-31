@@ -285,7 +285,10 @@ LinkedPackage link_legacy_package(const Package &package,
             symbol.write_side_effect =
                 symbol.read_side_effect ||
                 (symbol.name == "speed" || symbol.name == "direction" || symbol.name == "hspeed" ||
-                 symbol.name == "vspeed");
+                 symbol.name == "vspeed" || symbol.name == "x" || symbol.name == "y" ||
+                 symbol.name == "sprite_index" || symbol.name == "mask_index" ||
+                 symbol.name == "image_xscale" || symbol.name == "image_yscale" ||
+                 symbol.name == "image_angle" || symbol.name == "image_index");
         }
         const auto occurrence_field = at + (variable ? 12U : 4U);
         symbol.occurrences = data.u32(occurrence_field);

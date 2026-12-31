@@ -2,6 +2,9 @@
 #include "canvas.hpp"
 #include "platform_config.hpp"
 #include "package.hpp"
+#if REGML_DSI
+#include "platform/dsi/draw_cache.hpp"
+#endif
 #include <array>
 #include <bitset>
 #include <cstdint>
@@ -117,7 +120,39 @@ class GameAssets {
         unsigned tint = 0;
         std::uint8_t a8 = 0;
         std::uint8_t valid = 0;
+#if REGML_DSI
+        dsi::draw::QuadMemo memo{};
+#endif
     };
+    struct DsiSpriteCache {
+        std::uint32_t evict_gen = 0;
+        std::uint32_t cache_gen = 0;
+        int gl_id = 0;
+        int sprite_id = -1;
+        std::uint32_t frame_idx = 0;
+        std::int16_t s0 = 0, t0 = 0, s1 = 0, t1 = 0;
+        std::int32_t dx_off_q8 = 0, dy_off_q8 = 0;
+        std::int32_t dw_q8 = 0, dh_q8 = 0;
+        unsigned color = 0;
+        unsigned tint = 0;
+        std::uint8_t a8 = 0;
+        std::uint8_t valid = 0;
+        std::uint64_t sx_bits = 0, sy_bits = 0, alpha_bits = 0;
+#if REGML_DSI
+        dsi::draw::QuadMemo memo{};
+#endif
+    };
+    void draw_sprite_dsi_cached(Canvas &canvas,
+                                DsiSpriteCache &sc,
+                                int id,
+                                double frame,
+                                double x,
+                                double y,
+                                double sx,
+                                double sy,
+                                double angle,
+                                unsigned color,
+                                double alpha);
     void draw_tile_dsi_cached(Canvas &canvas,
                               DsiTileCache &tc,
                               int id,
@@ -138,6 +173,30 @@ class GameAssets {
                               std::int32_t &out_port_y_q8,
                               std::int32_t &out_vsx_q8,
                               std::int32_t &out_vsy_q8) const noexcept;
+    bool build_dsi_static_tile_quad(Canvas &canvas,
+                                    DsiTileCache &tc,
+                                    int id,
+                                    int source_x,
+                                    int source_y,
+                                    int width,
+                                    int height,
+                                    float x,
+                                    float y,
+                                    double sx,
+                                    double sy,
+                                    unsigned color,
+                                    std::uint32_t tile_data,
+                                    DsiStaticTileQuad &out_quad);
+    void get_dsi_view_params(Canvas &canvas,
+                             std::int32_t &vx_q8,
+                             std::int32_t &vy_q8,
+                             std::int32_t &px_q8,
+                             std::int32_t &py_q8,
+                             std::int32_t &sx_q16,
+                             std::int32_t &sy_q16,
+                             bool &unit_scale,
+                             std::uint32_t &cache_gen,
+                             std::uint32_t &evict_gen) const noexcept;
 #endif
     void draw_sprite(Canvas &canvas,
                      int id,
@@ -359,6 +418,17 @@ class GameAssets {
 #if REGML_WII
     bool ensure_wii_gpu_page(int page_id, std::uint64_t page_key, int &page_w, int &page_h);
 #elif REGML_DSI
+    bool populate_dsi_tile_cache(Canvas &canvas,
+                                 DsiTileCache &tc,
+                                 int id,
+                                 int source_x,
+                                 int source_y,
+                                 int width,
+                                 int height,
+                                 double sx,
+                                 double sy,
+                                 unsigned color,
+                                 std::uint32_t tile_data);
     bool ensure_dsi_gpu_page(int page_id, std::uint64_t page_key, int &page_w, int &page_h);
     bool read_dsi_texpack_region_rgb5a1(int page_id,
                                           int rx,

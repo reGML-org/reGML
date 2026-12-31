@@ -4,7 +4,12 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cerrno>
+#include <cstdio>
 #include <fstream>
+#if REGML_DSI
+#include <malloc.h>
+#endif
 #include <limits>
 #include <mutex>
 #include <string>
@@ -13,7 +18,11 @@ namespace regml {
 struct Package::FileReader {
     std::ifstream stream;
     std::mutex mutex;
+#if REGML_DSI
+    static constexpr std::size_t kCacheSize = 8192;
+#else
     static constexpr std::size_t kCacheSize = 65536;
+#endif
     std::vector<std::uint8_t> cache;
     std::size_t cache_offset = 0;
     std::size_t cache_len = 0;
@@ -51,6 +60,9 @@ std::vector<std::uint8_t> Package::read_bytes(std::size_t offset, std::size_t le
     read_into(offset, bytes);
     return bytes;
 }
+#if REGML_DSI
+[[gnu::section(".twl"), gnu::optimize("Os")]]
+#endif
 void Package::read_into(std::size_t offset, std::span<std::uint8_t> output) const {
     const auto length = output.size();
     if (offset > size_ || length > size_ - offset)
@@ -79,9 +91,62 @@ void Package::read_into(std::size_t offset, std::span<std::uint8_t> output) cons
             stream.seekg(static_cast<std::streamoff>(offset));
             stream.read(reinterpret_cast<char *>(reader_->cache.data()),
                         static_cast<std::streamsize>(to_read));
-            const auto got = static_cast<std::size_t>(stream.gcount());
-            if (got < length)
-                throw Error(ErrorKind::io, "could not read package range", offset);
+            auto got = static_cast<std::size_t>(stream.gcount());
+#if REGML_DSI
+            if (got < length) {
+                stream.clear();
+                stream.seekg(static_cast<std::streamoff>(offset));
+                stream.read(reinterpret_cast<char *>(reader_->cache.data()),
+                            static_cast<std::streamsize>(length));
+                got = static_cast<std::size_t>(stream.gcount());
+            }
+            if (got < length && !source_path_.empty()) {
+                stream.close();
+                stream.clear();
+                stream.open(source_path_, std::ios::binary);
+                if (stream) {
+                    stream.seekg(static_cast<std::streamoff>(offset));
+                    stream.read(reinterpret_cast<char *>(reader_->cache.data()),
+                                static_cast<std::streamsize>(length));
+                    got = static_cast<std::size_t>(stream.gcount());
+                }
+            }
+            int raw_err = errno;
+            std::size_t raw_got = 0;
+            bool raw_open = false;
+            if (got < length && !source_path_.empty()) {
+                errno = 0;
+                if (std::FILE *fp = std::fopen(source_path_.c_str(), "rb")) {
+                    raw_open = true;
+                    if (std::fseek(fp, static_cast<long>(offset), SEEK_SET) == 0)
+                        raw_got = std::fread(reader_->cache.data(), 1, length, fp);
+                    raw_err = errno;
+                    std::fclose(fp);
+                    if (raw_got >= length)
+                        got = raw_got;
+                } else {
+                    raw_err = errno;
+                }
+            }
+#endif
+            if (got < length) {
+#if REGML_DSI
+                const auto mi = mallinfo();
+                throw Error(ErrorKind::io,
+                            "could not read package range (off=" + std::to_string(offset) +
+                                " len=" + std::to_string(length) + " got=" + std::to_string(got) +
+                                " rop=" + std::to_string(raw_open ? 1 : 0) +
+                                " err=" + std::to_string(raw_err) +
+                                " free=" + std::to_string(mi.fordblks) + ")",
+                            offset);
+#else
+                throw Error(ErrorKind::io,
+                            "could not read package range (off=" + std::to_string(offset) +
+                                " len=" + std::to_string(length) + " to=" + std::to_string(to_read) +
+                                " got=" + std::to_string(got) + " sz=" + std::to_string(size_) + ")",
+                            offset);
+#endif
+            }
             reader_->cache_offset = offset;
             reader_->cache_len = got;
         }
@@ -92,7 +157,12 @@ void Package::read_into(std::size_t offset, std::span<std::uint8_t> output) cons
     stream.seekg(static_cast<std::streamoff>(offset));
     stream.read(reinterpret_cast<char *>(output.data()), static_cast<std::streamsize>(length));
     if (!stream)
-        throw Error(ErrorKind::io, "could not read package range", offset);
+        throw Error(ErrorKind::io,
+                    "could not read package range (big off=" + std::to_string(offset) +
+                        " len=" + std::to_string(length) +
+                        " got=" + std::to_string(static_cast<std::size_t>(stream.gcount())) +
+                        " sz=" + std::to_string(size_) + ")",
+                    offset);
 }
 const Chunk *Package::find_chunk(std::string_view name) const noexcept {
     const auto it =

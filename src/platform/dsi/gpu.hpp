@@ -35,6 +35,30 @@ struct DsiSubQuad {
 };
 
 DsiTexHandle dsi_gpu_resolve_cached_image(std::uint64_t key);
+struct DsiSubQuadArgs {
+    int gl_id;
+    std::int32_t x_q8, y_q8, w_q8, h_q8;
+    std::int16_t s0_q4, t0_q4, s1_q4, t1_q4;
+    unsigned tint;
+    std::uint8_t alpha8;
+};
+void dsi_gpu_draw_sub_quad_ptr(const DsiSubQuadArgs *q) noexcept;
+struct DsiStaticTileQuad {
+    int gl_id;
+    std::int32_t rx_q8, ry_q8, w_q8, h_q8;
+    std::int16_t s0_q4, t0_q4, s1_q4, t1_q4;
+    unsigned tint;
+    std::uint8_t alpha8;
+};
+void dsi_gpu_draw_static_tile_batch(const DsiStaticTileQuad *quads,
+                                    std::size_t count,
+                                    std::int32_t vx_q8,
+                                    std::int32_t vy_q8,
+                                    std::int32_t px_q8,
+                                    std::int32_t py_q8,
+                                    std::int32_t sx_q16,
+                                    std::int32_t sy_q16,
+                                    bool unit_scale) noexcept;
 void dsi_gpu_draw_sub_quad_fixed(int gl_id,
                                  std::int32_t x_q8,
                                  std::int32_t y_q8,

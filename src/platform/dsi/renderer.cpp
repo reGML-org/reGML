@@ -169,15 +169,22 @@ void DsiVideoWindow::present(const Canvas &canvas) {
     glFlush(GL_TRANS_MANUALSORT);
     swiWaitForVBlank();
     if (speed_multiplier_ <= 1.0) {
-        const double hz = std::max(1.0, target_fps_ * speed_multiplier_);
-        const int target_vblanks = std::clamp(static_cast<int>(60.0 / hz + 0.5), 1, 4);
-        if (target_vblanks > 1) {
+        static double s_last_fps = -1.0, s_last_spd = -1.0;
+        static int s_target_vblanks = 1;
+        static std::uint64_t s_target_ticks = 0;
+        if (s_last_fps != target_fps_ || s_last_spd != speed_multiplier_) {
+            s_last_fps = target_fps_;
+            s_last_spd = speed_multiplier_;
+            const double hz = std::max(1.0, target_fps_ * speed_multiplier_);
+            s_target_vblanks = std::clamp(static_cast<int>(60.0 / hz + 0.5), 1, 4);
             const double target_ms = std::max(0.0, (1000.0 / hz) - 2.0);
-            const std::uint64_t target_ticks = static_cast<std::uint64_t>(target_ms * 32.7285);
+            s_target_ticks = static_cast<std::uint64_t>(target_ms * 32.7285);
+        }
+        if (s_target_vblanks > 1) {
             const std::uint64_t start_timer = frame_start_ticks_;
-            for (int vblanks = 1; vblanks < target_vblanks; ++vblanks) {
+            for (int vblanks = 1; vblanks < s_target_vblanks; ++vblanks) {
                 const std::uint64_t elapsed = dsi_timer_ticks() - start_timer;
-                if (elapsed >= target_ticks) {
+                if (elapsed >= s_target_ticks) {
                     break;
                 }
                 swiWaitForVBlank();

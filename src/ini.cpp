@@ -1,4 +1,8 @@
 #include "ini.hpp"
+#if REGML_DSI
+#include "platform/dsi/save_store.hpp"
+#include <cstdio>
+#endif
 
 #include "error.hpp"
 
@@ -56,12 +60,23 @@ void IniFile::parse_contents(std::string_view contents) {
     }
 }
 
+#if REGML_DSI
+[[gnu::section(".twl"), gnu::optimize("Os")]]
+#endif
 void IniFile::open_file(std::filesystem::path path) {
     path_ = std::move(path);
     sections_.clear();
     dirty_ = false;
+    std::string contents;
+#if REGML_DSI
+    if (dsi_raw_save_active() && dsi_raw_save_read(path_.filename().string(), contents)) {
+        parse_contents(contents);
+        opened_ = true;
+        return;
+    }
+#endif
     std::ifstream file(path_);
-    const std::string contents{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    contents.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     parse_contents(contents);
     opened_ = true;
 }
@@ -150,28 +165,45 @@ void IniFile::delete_key(std::string_view section, std::string_view key) {
     dirty_ = true;
 }
 
+#if REGML_DSI
+[[gnu::section(".twl"), gnu::optimize("Os")]]
+#endif
 void IniFile::close(const std::function<bool()> &prepare_save_directory) {
     if (dirty_ && !path_.empty()) {
         if (!prepare_save_directory()) {
             clear();
             return;
         }
+        std::string contents;
+        for (const auto &[section, entries] : sections_) {
+            contents += '[';
+            contents += section;
+            contents += "]\n";
+            for (const auto &[key, value] : entries) {
+                contents += key;
+                contents += '=';
+                contents += value;
+                contents += '\n';
+            }
+        }
+#if REGML_DSI
+        if (dsi_raw_save_active()) {
+            dsi_raw_save_write(path_.filename().string(), contents);
+            clear();
+            return;
+        }
+#endif
+#if REGML_DSI
+        if (FILE *fp = std::fopen(path_.string().c_str(), "wb")) {
+            std::fwrite(contents.data(), 1u, contents.size(), fp);
+            std::fclose(fp);
+        }
+#else
         std::ofstream file(path_);
         if (file) {
-            std::string contents;
-            for (const auto &[section, entries] : sections_) {
-                contents += '[';
-                contents += section;
-                contents += "]\n";
-                for (const auto &[key, value] : entries) {
-                    contents += key;
-                    contents += '=';
-                    contents += value;
-                    contents += '\n';
-                }
-            }
             file.write(contents.data(), static_cast<std::streamsize>(contents.size()));
         }
+#endif
     }
     clear();
 }

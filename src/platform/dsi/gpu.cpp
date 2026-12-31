@@ -106,8 +106,6 @@ inline void dsi_prof_end_frame() noexcept {
     s_gpu_prof.sum_ticks += delta;
     ++s_gpu_prof.frames;
     if (s_gpu_prof.frames >= 60u) {
-        const std::uint32_t avg = static_cast<std::uint32_t>(s_gpu_prof.sum_ticks / s_gpu_prof.frames);
-        std::printf("[dsi-gpu] avg=%u ticks/frame (last=%u)\n", avg, static_cast<std::uint32_t>(delta));
         s_gpu_prof.sum_ticks = 0;
         s_gpu_prof.frames = 0;
     }
@@ -1090,8 +1088,12 @@ void dsi_gpu_begin() {
         s_bound_poly_fmt = 0xFFFFFFFFu;
         s_bound_color = 0xFFFFFFFFu;
         s_in_quad_stream = false;
-        s_textures_used.clear();
-        apply_matrices();
+        static int s_mat_w = -1, s_mat_h = -1;
+        if (s_mat_w != s_viewport_w || s_mat_h != s_viewport_h) {
+            s_mat_w = s_viewport_w;
+            s_mat_h = s_viewport_h;
+            apply_matrices();
+        }
         dsi_prof_begin_frame();
     }
 }
@@ -1528,7 +1530,7 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
                     ok_pal = glTexImage2D(0, 0, GL_RGB16, size_x, size_y, 0,
                                           TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT, s_auto_pal16_buf.data());
                 }
-                for (int retry = 0; retry < 8 && ok_pal == 0 && s_tex_lru_tail != kLruNull; ++retry) {
+                for (int retry = 0; retry < 32 && ok_pal == 0 && s_tex_lru_tail != kLruNull; ++retry) {
                     if (!evict_one_stale_lru()) {
                         evict_one_lru(true);
                     }
@@ -1552,15 +1554,15 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
         s_pending_delete_textures.clear();
         ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, upload_ptr);
     }
-    for (int retry = 0; retry < 8 && ok == 0 && s_tex_lru_tail != kLruNull; ++retry) {
-        if (!evict_one_stale_lru()) {
-            evict_one_lru(true);
-        }
-        ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, upload_ptr);
-    }
     if (ok == 0 && !s_prev_delete_textures.empty()) {
         glDeleteTextures(static_cast<int>(s_prev_delete_textures.size()), s_prev_delete_textures.data());
         s_prev_delete_textures.clear();
+        ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, upload_ptr);
+    }
+    for (int retry = 0; retry < 32 && ok == 0 && s_tex_lru_tail != kLruNull; ++retry) {
+        if (!evict_one_stale_lru()) {
+            evict_one_lru(true);
+        }
         ok = glTexImage2D(0, 0, GL_RGBA, size_x, size_y, 0, TEXGEN_OFF, upload_ptr);
     }
     if (ok == 0) {
@@ -1700,6 +1702,269 @@ DsiTexHandle dsi_gpu_resolve_cached_image(std::uint64_t key) {
     return {tex->gl_id, tex->used_w, tex->used_h};
 }
 
+[[gnu::section(".itcm"), gnu::target("arm"), gnu::hot]]
+void dsi_gpu_draw_sub_quad_ptr(const DsiSubQuadArgs *q) noexcept {
+    const int gl_id = q->gl_id;
+    const std::int32_t w_q8 = q->w_q8;
+    const std::int32_t h_q8 = q->h_q8;
+    const std::uint8_t alpha8 = q->alpha8;
+    if (gl_id <= 0 || w_q8 == 0 || h_q8 == 0 || (s_blend_enabled && alpha8 == 0u)) {
+        return;
+    }
+    const std::int32_t x_q8 = q->x_q8;
+    const std::int32_t y_q8 = q->y_q8;
+    const std::int32_t x2_q8 = x_q8 + w_q8;
+    const std::int32_t y2_q8 = y_q8 + h_q8;
+    const std::int32_t vw_q8 = s_viewport_w << 8;
+    const std::int32_t vh_q8 = s_viewport_h << 8;
+    const std::int32_t min_x = (w_q8 >= 0) ? x_q8 : x2_q8;
+    const std::int32_t max_x = (w_q8 >= 0) ? x2_q8 : x_q8;
+    const std::int32_t min_y = (h_q8 >= 0) ? y_q8 : y2_q8;
+    const std::int32_t max_y = (h_q8 >= 0) ? y2_q8 : y_q8;
+    if (max_x <= 0 || min_x >= vw_q8 || max_y <= 0 || min_y >= vh_q8) {
+        return;
+    }
+    ensure_hw_initialized();
+    const unsigned tint = q->tint;
+    const std::uint32_t color_key = tint & 0xFFFFFFu;
+    std::uint32_t fmt;
+    if (alpha8 == 255u || !s_blend_enabled) [[likely]] {
+        fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
+    } else {
+        const std::uint32_t alpha5 = alpha8_to_alpha5(alpha8);
+        if (alpha5 == 0u)
+            return;
+        if (alpha5 < 31u) {
+            const std::uint32_t id = s_poly_id;
+            s_poly_id = (s_poly_id >= 62u) ? 1u : (s_poly_id + 1u);
+            fmt = POLY_ALPHA(alpha5) | POLY_CULL_NONE | POLY_ID(id);
+        } else {
+            fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
+        }
+    }
+    if (s_bound_gl_id != gl_id) {
+        s_bound_gl_id = gl_id;
+        s_in_quad_stream = false;
+        glBindTexture(0, gl_id);
+    }
+    if (s_bound_poly_fmt != fmt) {
+        s_bound_poly_fmt = fmt;
+        s_in_quad_stream = false;
+        glPolyFmt(fmt);
+    }
+    if (s_bound_color != color_key) {
+        s_bound_color = color_key;
+        s_in_quad_stream = false;
+        glColor3b(static_cast<std::uint8_t>((tint >> 16) & 0xFFu),
+                  static_cast<std::uint8_t>((tint >> 8) & 0xFFu),
+                  static_cast<std::uint8_t>(tint & 0xFFu));
+    }
+    if (!s_in_quad_stream) {
+        GFX_BEGIN = GL_QUAD;
+        s_in_quad_stream = true;
+    }
+    const v16 z = next_depth();
+    const bool inside = (min_x >= 0 && max_x <= vw_q8 && min_y >= 0 && max_y <= vh_q8);
+    const v16 vx0 = inside ? static_cast<v16>((x_q8 + 4) >> 3) : to_v16_q8(x_q8);
+    const v16 vy0 = inside ? static_cast<v16>((y_q8 + 4) >> 3) : to_v16_q8(y_q8);
+    const v16 vx1 = inside ? static_cast<v16>((x2_q8 + 4) >> 3) : to_v16_q8(x2_q8);
+    const v16 vy1 = inside ? static_cast<v16>((y2_q8 + 4) >> 3) : to_v16_q8(y2_q8);
+    emit_textured_quad_verts_packed(q->s0_q4, q->t0_q4, q->s1_q4, q->t1_q4,
+                                    vx0, vy0, vx1, vy1, z);
+    ++s_frame_draw_calls;
+    ++s_flush_draw_calls;
+    s_last_texture_id = static_cast<std::uint32_t>(gl_id);
+}
+
+[[gnu::section(".twl"), gnu::optimize("O3"), gnu::target("arm"), gnu::hot]]
+void dsi_gpu_draw_static_tile_batch(const DsiStaticTileQuad *quads,
+                                    std::size_t count,
+                                    std::int32_t vx_q8,
+                                    std::int32_t vy_q8,
+                                    std::int32_t px_q8,
+                                    std::int32_t py_q8,
+                                    std::int32_t sx_q16,
+                                    std::int32_t sy_q16,
+                                    bool unit_scale) noexcept {
+    if (!quads || count == 0u) {
+        return;
+    }
+    ensure_hw_initialized();
+    const std::int32_t vw_q8 = s_viewport_w << 8;
+    const std::int32_t vh_q8 = s_viewport_h << 8;
+    const std::int32_t ox_q8 = px_q8 - vx_q8;
+    const std::int32_t oy_q8 = py_q8 - vy_q8;
+    const std::int32_t vis_x0 = -ox_q8;
+    const std::int32_t vis_x1 = vw_q8 - ox_q8;
+    const std::int32_t vis_y0 = -oy_q8;
+    const std::int32_t vis_y1 = vh_q8 - oy_q8;
+    const bool blend_on = s_blend_enabled;
+    int bound_gl = s_bound_gl_id;
+    std::uint32_t bound_fmt = s_bound_poly_fmt;
+    std::uint32_t bound_color = s_bound_color;
+    bool in_stream = s_in_quad_stream;
+    std::size_t drawn = 0u;
+    int last_gl = -1;
+
+    if (unit_scale) [[likely]] {
+        for (std::size_t i = 0u; i < count; ++i) {
+            const DsiStaticTileQuad &q = quads[i];
+            const std::int32_t w_q8 = q.w_q8;
+            const std::int32_t h_q8 = q.h_q8;
+            const int gl_id = q.gl_id;
+            const std::uint8_t alpha8 = q.alpha8;
+            if (gl_id <= 0 || w_q8 == 0 || h_q8 == 0)
+                continue;
+            const std::int32_t rx2 = q.rx_q8 + w_q8;
+            const std::int32_t rmin_x = (w_q8 >= 0) ? q.rx_q8 : rx2;
+            const std::int32_t rmax_x = (w_q8 >= 0) ? rx2 : q.rx_q8;
+            if (rmax_x <= vis_x0 || rmin_x >= vis_x1)
+                continue;
+            const std::int32_t ry2 = q.ry_q8 + h_q8;
+            const std::int32_t rmin_y = (h_q8 >= 0) ? q.ry_q8 : ry2;
+            const std::int32_t rmax_y = (h_q8 >= 0) ? ry2 : q.ry_q8;
+            if (rmax_y <= vis_y0 || rmin_y >= vis_y1)
+                continue;
+            if (blend_on && alpha8 == 0u)
+                continue;
+            std::uint32_t fmt;
+            if (alpha8 == 255u || !blend_on) [[likely]] {
+                fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
+            } else {
+                const std::uint32_t alpha5 = alpha8_to_alpha5(alpha8);
+                if (alpha5 == 0u)
+                    continue;
+                if (alpha5 < 31u) {
+                    const std::uint32_t id = s_poly_id;
+                    s_poly_id = (s_poly_id >= 62u) ? 1u : (s_poly_id + 1u);
+                    fmt = POLY_ALPHA(alpha5) | POLY_CULL_NONE | POLY_ID(id);
+                } else {
+                    fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
+                }
+            }
+            if (bound_gl != gl_id) {
+                bound_gl = gl_id;
+                in_stream = false;
+                glBindTexture(0, gl_id);
+            }
+            if (bound_fmt != fmt) {
+                bound_fmt = fmt;
+                in_stream = false;
+                glPolyFmt(fmt);
+            }
+            const unsigned tint = q.tint;
+            const std::uint32_t color_key = tint & 0xFFFFFFu;
+            if (bound_color != color_key) {
+                bound_color = color_key;
+                in_stream = false;
+                glColor3b(static_cast<std::uint8_t>((tint >> 16) & 0xFFu),
+                          static_cast<std::uint8_t>((tint >> 8) & 0xFFu),
+                          static_cast<std::uint8_t>(tint & 0xFFu));
+            }
+            if (!in_stream) {
+                GFX_BEGIN = GL_QUAD;
+                in_stream = true;
+            }
+            const std::int32_t x_q8 = q.rx_q8 + ox_q8;
+            const std::int32_t y_q8 = q.ry_q8 + oy_q8;
+            const std::int32_t x2_q8 = rx2 + ox_q8;
+            const std::int32_t y2_q8 = ry2 + oy_q8;
+            const v16 z = next_depth();
+            const bool inside = (rmin_x >= vis_x0 && rmax_x <= vis_x1 && rmin_y >= vis_y0 && rmax_y <= vis_y1);
+            const v16 vx0 = inside ? static_cast<v16>((x_q8 + 4) >> 3) : to_v16_q8(x_q8);
+            const v16 vy0 = inside ? static_cast<v16>((y_q8 + 4) >> 3) : to_v16_q8(y_q8);
+            const v16 vx1 = inside ? static_cast<v16>((x2_q8 + 4) >> 3) : to_v16_q8(x2_q8);
+            const v16 vy1 = inside ? static_cast<v16>((y2_q8 + 4) >> 3) : to_v16_q8(y2_q8);
+            emit_textured_quad_verts_packed(q.s0_q4, q.t0_q4, q.s1_q4, q.t1_q4,
+                                            vx0, vy0, vx1, vy1, z);
+            ++drawn;
+            last_gl = gl_id;
+        }
+    } else for (std::size_t i = 0u; i < count; ++i) {
+        const DsiStaticTileQuad &q = quads[i];
+        const int gl_id = q.gl_id;
+        const std::uint8_t alpha8 = q.alpha8;
+        if (gl_id <= 0 || q.w_q8 == 0 || q.h_q8 == 0 || (blend_on && alpha8 == 0u)) {
+            continue;
+        }
+        const std::int32_t x_q8 = static_cast<std::int32_t>((static_cast<std::int64_t>(q.rx_q8 - vx_q8) * sx_q16) >> 16) + px_q8;
+        const std::int32_t y_q8 = static_cast<std::int32_t>((static_cast<std::int64_t>(q.ry_q8 - vy_q8) * sy_q16) >> 16) + py_q8;
+        const std::int32_t w_q8 = static_cast<std::int32_t>((static_cast<std::int64_t>(q.w_q8) * sx_q16) >> 16);
+        const std::int32_t h_q8 = static_cast<std::int32_t>((static_cast<std::int64_t>(q.h_q8) * sy_q16) >> 16);
+        if (w_q8 == 0 || h_q8 == 0) {
+            continue;
+        }
+        const std::int32_t x2_q8 = x_q8 + w_q8;
+        const std::int32_t y2_q8 = y_q8 + h_q8;
+        const std::int32_t min_x = (w_q8 >= 0) ? x_q8 : x2_q8;
+        const std::int32_t max_x = (w_q8 >= 0) ? x2_q8 : x_q8;
+        const std::int32_t min_y = (h_q8 >= 0) ? y_q8 : y2_q8;
+        const std::int32_t max_y = (h_q8 >= 0) ? y2_q8 : y_q8;
+        if (max_x <= 0 || min_x >= vw_q8 || max_y <= 0 || min_y >= vh_q8) {
+            continue;
+        }
+        std::uint32_t fmt;
+        if (alpha8 == 255u || !blend_on) [[likely]] {
+            fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
+        } else {
+            const std::uint32_t alpha5 = alpha8_to_alpha5(alpha8);
+            if (alpha5 == 0u) {
+                continue;
+            }
+            if (alpha5 < 31u) {
+                const std::uint32_t id = s_poly_id;
+                s_poly_id = (s_poly_id >= 62u) ? 1u : (s_poly_id + 1u);
+                fmt = POLY_ALPHA(alpha5) | POLY_CULL_NONE | POLY_ID(id);
+            } else {
+                fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
+            }
+        }
+        if (bound_gl != gl_id) {
+            bound_gl = gl_id;
+            in_stream = false;
+            glBindTexture(0, gl_id);
+        }
+        if (bound_fmt != fmt) {
+            bound_fmt = fmt;
+            in_stream = false;
+            glPolyFmt(fmt);
+        }
+        const unsigned tint = q.tint;
+        const std::uint32_t color_key = tint & 0xFFFFFFu;
+        if (bound_color != color_key) {
+            bound_color = color_key;
+            in_stream = false;
+            glColor3b(static_cast<std::uint8_t>((tint >> 16) & 0xFFu),
+                      static_cast<std::uint8_t>((tint >> 8) & 0xFFu),
+                      static_cast<std::uint8_t>(tint & 0xFFu));
+        }
+        if (!in_stream) {
+            GFX_BEGIN = GL_QUAD;
+            in_stream = true;
+        }
+        const v16 z = next_depth();
+        const bool inside = (min_x >= 0 && max_x <= vw_q8 && min_y >= 0 && max_y <= vh_q8);
+        const v16 vx0 = inside ? static_cast<v16>((x_q8 + 4) >> 3) : to_v16_q8(x_q8);
+        const v16 vy0 = inside ? static_cast<v16>((y_q8 + 4) >> 3) : to_v16_q8(y_q8);
+        const v16 vx1 = inside ? static_cast<v16>((x2_q8 + 4) >> 3) : to_v16_q8(x2_q8);
+        const v16 vy1 = inside ? static_cast<v16>((y2_q8 + 4) >> 3) : to_v16_q8(y2_q8);
+        emit_textured_quad_verts_packed(q.s0_q4, q.t0_q4, q.s1_q4, q.t1_q4,
+                                        vx0, vy0, vx1, vy1, z);
+        ++drawn;
+        last_gl = gl_id;
+    }
+
+    s_bound_gl_id = bound_gl;
+    s_bound_poly_fmt = bound_fmt;
+    s_bound_color = bound_color;
+    s_in_quad_stream = in_stream;
+    if (drawn > 0u) {
+        s_frame_draw_calls += drawn;
+        s_flush_draw_calls += drawn;
+        s_last_texture_id = static_cast<std::uint32_t>(last_gl);
+    }
+}
+
 [[gnu::section(".itcm"), gnu::target("arm")]]
 void dsi_gpu_draw_sub_quad_fixed(int gl_id,
                                  std::int32_t x_q8,
@@ -1726,19 +1991,22 @@ void dsi_gpu_draw_sub_quad_fixed(int gl_id,
     if (max_x <= 0 || min_x >= vw_q8 || max_y <= 0 || min_y >= vh_q8) {
         return;
     }
-    const std::uint32_t alpha5 = alpha8_to_alpha5(alpha8);
-    if (s_blend_enabled && alpha5 == 0u) {
-        return;
-    }
     ensure_hw_initialized();
     const std::uint32_t color_key = tint & 0xFFFFFFu;
     std::uint32_t fmt;
-    if (s_blend_enabled && alpha5 < 31u) {
-        const std::uint32_t id = s_poly_id;
-        s_poly_id = (s_poly_id >= 62u) ? 1u : (s_poly_id + 1u);
-        fmt = POLY_ALPHA(alpha5) | POLY_CULL_NONE | POLY_ID(id);
-    } else {
+    if (alpha8 == 255u || !s_blend_enabled) [[likely]] {
         fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
+    } else {
+        const std::uint32_t alpha5 = alpha8_to_alpha5(alpha8);
+        if (alpha5 == 0u)
+            return;
+        if (alpha5 < 31u) {
+            const std::uint32_t id = s_poly_id;
+            s_poly_id = (s_poly_id >= 62u) ? 1u : (s_poly_id + 1u);
+            fmt = POLY_ALPHA(alpha5) | POLY_CULL_NONE | POLY_ID(id);
+        } else {
+            fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
+        }
     }
     if (s_bound_gl_id != gl_id) {
         s_bound_gl_id = gl_id;
@@ -1930,8 +2198,13 @@ void dsi_gpu_image(std::span<const std::uint32_t> pixels,
 }
 
 void dsi_gpu_set_viewport(int width, int height) {
-    s_viewport_w = std::max(1, width);
-    s_viewport_h = std::max(1, height);
+    const int nw = std::max(1, width);
+    const int nh = std::max(1, height);
+    if (nw == s_viewport_w && nh == s_viewport_h) {
+        return;
+    }
+    s_viewport_w = nw;
+    s_viewport_h = nh;
     s_viewport_wf = static_cast<float>(s_viewport_w);
     s_viewport_hf = static_cast<float>(s_viewport_h);
     if (s_hw_initialized) {

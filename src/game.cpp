@@ -30,9 +30,21 @@
 #if REGML_DSI
 #include "platform/dsi/aot.hpp"
 #include "platform/dsi/gpu.hpp"
+#include "platform/dsi/perf_log.hpp"
+#include "platform/dsi/save_store.hpp"
+#include <sys/stat.h>
 #include <nds.h>
 namespace regml {
 std::uint64_t dsi_timer_ticks() noexcept;
+[[gnu::noinline]]
+bool dsi_text_cache_try_replay(int inst_id, std::uint64_t key, int cw, int ch,
+                               const void *assets_ptr) noexcept;
+void dsi_text_cache_begin_record(int inst_id, std::uint64_t key, int cw, int ch) noexcept;
+void dsi_text_cache_end_record(bool ok, std::uint64_t post_key) noexcept;
+bool dsi_draw_text_char_fast(const void *assets_ptr, const Canvas &canvas, int font,
+                             std::uint8_t ch, std::uint64_t x_raw, std::uint64_t y_raw,
+                             unsigned color, double alpha,
+                             std::uint64_t sx_raw, std::uint64_t sy_raw) noexcept;
 }
 #endif
 #include <algorithm>
@@ -326,7 +338,9 @@ struct Object {
     std::string_view name;
     int sprite = -1, mask = -1, parent = -1, depth = 0;
     bool visible = false, persistent = false, solid = false;
-    bool has_collision_events = false, has_keyboard_events = false;
+    bool has_collision_events = false, has_keyboard_events = false, has_outside_room_event = false, has_extra_draw_events = false, has_children = false;
+    std::array<std::uint64_t, 4> held_key_mask{};
+    std::array<std::uint64_t, 4> pressed_key_mask{};
     std::vector<EventCode> events;
     std::vector<EventOwner> event_owners;
     std::array<int, 3> step_owners{-1, -1, -1};
@@ -636,8 +650,10 @@ struct Instance {
     std::size_t references = 0;
     std::size_t spatial_order = 0;
     std::uint32_t spatial_query_generation = 0;
-    bool alive = true, outside_room = false, deactivated = false, manual_depth = false, destroying = false;
-    bool spatial_large = false, frame_visible = false;
+    bool alive : 1 = true, outside_room : 1 = false, deactivated : 1 = false, manual_depth : 1 = false;
+    bool destroying : 1 = false, spatial_large : 1 = false, frame_visible : 1 = false, spatial_has_range : 1 = false;
+    int spatial_sprite = -1;
+    std::int32_t spatial_l = 0, spatial_r = 0, spatial_t = 0, spatial_b = 0;
     std::uint16_t active_alarm_mask = 0;
     struct BBoxCache {
         double left = 0, right = 0, top = 0, bottom = 0;
@@ -647,6 +663,9 @@ struct Instance {
         bool populated = false;
     };
     mutable BBoxCache bbox_cache;
+#if REGML_DSI
+    mutable GameAssets::DsiSpriteCache dsi_sp_cache{};
+#endif
     Value v_x{std::int32_t{0}}, v_y{std::int32_t{0}}, v_xprevious{std::int32_t{0}}, v_yprevious{std::int32_t{0}};
     Value v_hspeed{std::int32_t{0}}, v_vspeed{std::int32_t{0}}, v_friction{std::int32_t{0}}, v_gravity{std::int32_t{0}}, v_gravity_direction{std::int32_t{270}};
     Value v_speed{std::int32_t{0}}, v_direction{std::int32_t{0}}, v_path_index{std::int32_t{-1}};
@@ -661,7 +680,7 @@ struct Instance {
         Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}},
         Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}}, Value{std::int32_t{-1}}};
     VariableStore vars;
-    SymbolVarCache<16> symbol_cache;
+    SymbolVarCache<4> symbol_cache;
     std::vector<SpatialCellMembership> spatial_cells;
 
     Value *builtin_by_id(BuiltinField f) noexcept {
@@ -1079,6 +1098,11 @@ struct GameSession::Impl {
     bool collision_grid_dirty = true;
     bool collision_pass_active = false;
     std::uint64_t collision_geometry_generation = 0;
+    std::uint64_t world_geometry_generation = 0;
+    std::uint64_t last_cg_world_gen = ~std::uint64_t{0};
+    std::size_t last_cg_cnt = ~std::size_t{0};
+    int last_cg_room = -9999;
+    const void *last_cg_first = nullptr;
     std::vector<Room> rooms;
     std::unordered_map<int, Camera> cameras;
     std::array<Matrix4, 3> transform_matrices{identity_matrix(), identity_matrix(), identity_matrix()};
@@ -1379,6 +1403,14 @@ struct GameSession::Impl {
     std::unordered_map<int, Canvas> surfaces;
     int next_surface = 1, surface_target = 0;
     int app_surface_id = 0;
+#if REGML_DSI
+    int cached_surface_id = -1;
+    int cached_surface_w = -1;
+    int cached_surface_h = -1;
+    inline void invalidate_surface_cache() noexcept { cached_surface_id = -1; }
+#else
+    inline void invalidate_surface_cache() noexcept {}
+#endif
     bool application_surface_draw_enabled = true;
     std::vector<int> surface_target_stack;
     std::vector<std::array<double, 6>> surface_view_stack;
@@ -1414,7 +1446,33 @@ struct GameSession::Impl {
     int next_ds = 0;
     int next_buffer = 1, next_async_request = 1, next_delayed_call = 1;
     int next_particle_type = 1, next_particle_system = 1, next_particle_emitter = 1, next_audio_emitter = 1;
+#if REGML_DSI
+    struct DsiStdFile { int id = -1; std::FILE *fp = nullptr; };
+    DsiStdFile dsi_std_files[8]{};
+    [[gnu::section(".twl"), gnu::optimize("Os")]]
+    std::FILE *find_std_file(int id) noexcept {
+        for (auto &sf : dsi_std_files)
+            if (sf.id == id)
+                return sf.fp;
+        return nullptr;
+    }
+    struct DsiRawTextFile {
+        int id = -1;
+        std::string name, buf;
+        std::size_t pos = 0;
+        bool write = false;
+    };
+    DsiRawTextFile dsi_raw_files[4]{};
+    [[gnu::section(".twl"), gnu::optimize("Os")]]
+    DsiRawTextFile *find_raw_file(int id) noexcept {
+        for (auto &rf : dsi_raw_files)
+            if (rf.id == id)
+                return &rf;
+        return nullptr;
+    }
+#else
     std::unordered_map<int, std::unique_ptr<std::fstream>> files;
+#endif
     int next_file = 0;
     std::filesystem::path save_dir;
     IniFile ini;
@@ -1448,7 +1506,7 @@ struct GameSession::Impl {
     std::size_t draw_event_depth = 0;
     int current_code = -1;
     std::size_t current_vm_address = 0;
-    int current_room = -1, pending_room = -1, next_id = 200000;
+    int current_room = -1, pending_room = -1, next_id = 200000, dsi_er_step = 0;
     std::mt19937 random{0x7265474d};
     bool game_started = false;
     struct EventFrame {
@@ -1568,11 +1626,33 @@ struct GameSession::Impl {
         }();
         return reg;
     }
+    enum class FastBuiltinId : std::uint8_t {
+        none = 0,
+        string_char_at,
+        surface_get_width,
+        surface_get_height,
+        draw_set_font,
+        draw_set_color,
+        draw_set_alpha,
+        ord,
+        string_length,
+        floor,
+        round,
+        real,
+        random,
+        abs,
+        draw_text,
+        draw_text_transformed,
+    };
     struct LinkedFuncTarget {
         BuiltinFn builtin = nullptr;
         std::int32_t script_code = -1;
-        std::int32_t builtin_index = -1;
+        std::int16_t builtin_index = -1;
+        FastBuiltinId fast_id = FastBuiltinId::none;
     };
+#if REGML_DSI
+    static_assert(sizeof(LinkedFuncTarget) == 16);
+#endif
     struct VarMeta {
         BuiltinField builtin_field = BuiltinField::none;
         bool alarm_array = false;
@@ -1626,9 +1706,31 @@ struct GameSession::Impl {
             const auto idx = reg.find_index(name);
             if (idx >= 0) {
                 const auto &entry = reg.entries[static_cast<std::size_t>(idx)];
-                function_targets_[id].builtin_index = idx;
-                if ((entry.flags & kBuiltinFast) != 0)
-                    function_targets_[id].builtin = entry.fn;
+                function_targets_[id].builtin_index = static_cast<std::int16_t>(idx);
+                if ((entry.flags & kBuiltinFast) != 0) {
+                    const BuiltinFn fn = entry.fn;
+                    function_targets_[id].builtin = fn;
+#if REGML_DSI
+                    FastBuiltinId fid = FastBuiltinId::none;
+                    if (fn == &Impl::builtin_string_char_at) fid = FastBuiltinId::string_char_at;
+                    else if (fn == &Impl::builtin_h_surface_get_width)
+                        fid = (name == "surface_get_width") ? FastBuiltinId::surface_get_width
+                                                            : FastBuiltinId::surface_get_height;
+                    else if (fn == &Impl::builtin_draw_set_font) fid = FastBuiltinId::draw_set_font;
+                    else if (fn == &Impl::builtin_draw_set_color) fid = FastBuiltinId::draw_set_color;
+                    else if (fn == &Impl::builtin_draw_set_alpha) fid = FastBuiltinId::draw_set_alpha;
+                    else if (fn == &Impl::builtin_ord) fid = FastBuiltinId::ord;
+                    else if (fn == &Impl::builtin_string_length) fid = FastBuiltinId::string_length;
+                    else if (fn == &Impl::builtin_floor) fid = FastBuiltinId::floor;
+                    else if (fn == &Impl::builtin_round) fid = FastBuiltinId::round;
+                    else if (fn == &Impl::builtin_h_real) fid = FastBuiltinId::real;
+                    else if (fn == &Impl::builtin_fast_random) fid = FastBuiltinId::random;
+                    else if (fn == &Impl::builtin_fast_abs) fid = FastBuiltinId::abs;
+                    else if (fn == &Impl::builtin_draw_text) fid = FastBuiltinId::draw_text;
+                    else if (fn == &Impl::builtin_draw_text_transformed) fid = FastBuiltinId::draw_text_transformed;
+                    function_targets_[id].fast_id = fid;
+#endif
+                }
             } else if (const auto it = script_names.find(name);
                        it != script_names.end()) {
                 function_targets_[id].script_code = it->second;
@@ -3253,10 +3355,22 @@ struct GameSession::Impl {
             for (std::size_t guard = 0; definition && guard < objects.size(); ++guard) {
                 for (const auto &event : definition->events) {
                     object.has_collision_events |= event.key.first == 4;
-                    object.has_keyboard_events |= event.key.first == 5 || event.key.first == 9;
+                    if (event.key.first == 5 && event.key.second >= 0 && event.key.second < 256) {
+                        object.has_keyboard_events = true;
+                        object.held_key_mask[static_cast<std::size_t>(event.key.second) >> 6] |=
+                            std::uint64_t{1} << (event.key.second & 63);
+                    } else if (event.key.first == 9 && event.key.second >= 0 && event.key.second < 256) {
+                        object.has_keyboard_events = true;
+                        object.pressed_key_mask[static_cast<std::size_t>(event.key.second) >> 6] |=
+                            std::uint64_t{1} << (event.key.second & 63);
+                    }
+                    object.has_outside_room_event |= (event.key.first == 7 && event.key.second == 0);
+                    object.has_extra_draw_events |= (event.key.first == 8 && event.key.second != 0);
                     object.event_owners.push_back({event.key, static_cast<int>(definition - objects.data())});
                 }
                 const int parent = definition->parent;
+                if (parent >= 0 && static_cast<std::size_t>(parent) < objects.size())
+                    objects[static_cast<std::size_t>(parent)].has_children = true;
                 definition = parent >= 0 && static_cast<std::size_t>(parent) < objects.size()
                                  ? &objects[static_cast<std::size_t>(parent)]
                                  : nullptr;
@@ -3488,10 +3602,22 @@ struct GameSession::Impl {
             for (std::size_t guard = 0; definition && guard < objects.size(); ++guard) {
                 for (const auto &event : definition->events) {
                     object.has_collision_events |= event.key.first == 4;
-                    object.has_keyboard_events |= event.key.first == 5 || event.key.first == 9;
+                    if (event.key.first == 5 && event.key.second >= 0 && event.key.second < 256) {
+                        object.has_keyboard_events = true;
+                        object.held_key_mask[static_cast<std::size_t>(event.key.second) >> 6] |=
+                            std::uint64_t{1} << (event.key.second & 63);
+                    } else if (event.key.first == 9 && event.key.second >= 0 && event.key.second < 256) {
+                        object.has_keyboard_events = true;
+                        object.pressed_key_mask[static_cast<std::size_t>(event.key.second) >> 6] |=
+                            std::uint64_t{1} << (event.key.second & 63);
+                    }
+                    object.has_outside_room_event |= (event.key.first == 7 && event.key.second == 0);
+                    object.has_extra_draw_events |= (event.key.first == 8 && event.key.second != 0);
                     object.event_owners.push_back({event.key, static_cast<int>(definition - objects.data())});
                 }
                 const int parent = definition->parent;
+                if (parent >= 0 && static_cast<std::size_t>(parent) < objects.size())
+                    objects[static_cast<std::size_t>(parent)].has_children = true;
                 definition = parent >= 0 && static_cast<std::size_t>(parent) < objects.size()
                                  ? &objects[static_cast<std::size_t>(parent)]
                                  : nullptr;
@@ -3587,9 +3713,16 @@ struct GameSession::Impl {
         if (!load_chunks.empty())
             std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
     }
+    [[gnu::section(".twl.text"), gnu::noinline, gnu::optimize("Os")]]
     void load_room_payload(Room &room) {
         if (room.payload_loaded)
             return;
+        room.instances.clear();
+        room.layers.clear();
+        room.layer_indices.clear();
+        room.views.clear();
+        room.backgrounds.clear();
+        room.tiles.clear();
         const auto *ro = package.find_chunk("ROOM");
         const auto p = room.source_offset;
 #if REGML_DSI
@@ -3613,7 +3746,10 @@ struct GameSession::Impl {
             for (std::size_t f = 0; f < 14; ++f)
                 room.views[std::string(fields[f]) + "[" + std::to_string(v) + "]"] = vr.i32(f * 4);
         }
-        for (auto q : list(r.u32(48), *ro)) {
+        room.instances.clear();
+        const auto inst_list = list(r.u32(48), *ro);
+        room.instances.reserve(inst_list.size());
+        for (auto q : inst_list) {
             const auto ir = record(q, *ro, linked.shared_code ? 48 : 40);
             Placement placement;
             placement.x = ir.i32(0);
@@ -3814,7 +3950,15 @@ struct GameSession::Impl {
             if (b.i32(0) && b.i32(8) >= 0)
                 room.backgrounds.push_back({b.i32(8), b.i32(12), b.i32(16), b.i32(4) != 0});
         }
-        for (auto q : list(r.u32(52), *ro)) {
+        const auto tile_list = list(r.u32(52), *ro);
+        if (!room.has_layers)
+            room.tiles.clear();
+        dsi_er_step = 11;
+        if (room.tiles.capacity() < room.tiles.size() + tile_list.size())
+            room.tiles.reserve(room.tiles.size() + tile_list.size());
+        dsi_er_step = 12;
+        bool tiles_sorted_desc = true;
+        for (auto q : tile_list) {
             const auto t = record(q, *ro, 48);
             Tile tile;
             tile.id = t.i32(8);
@@ -3829,10 +3973,14 @@ struct GameSession::Impl {
             tile.sx = regml::bit_cast<float>(t.u32(36));
             tile.sy = regml::bit_cast<float>(t.u32(40));
             tile.color = t.u32(44);
+            if (!room.tiles.empty() && room.tiles.back().depth < tile.depth)
+                tiles_sorted_desc = false;
             room.tiles.push_back(tile);
         }
-        std::stable_sort(room.tiles.begin(), room.tiles.end(),
-                         [](const Tile &a, const Tile &b) { return a.depth > b.depth; });
+        if (!tiles_sorted_desc) {
+            std::stable_sort(room.tiles.begin(), room.tiles.end(),
+                             [](const Tile &a, const Tile &b) { return a.depth > b.depth; });
+        }
         room.payload_loaded = true;
     }
     InstancePtr make(const Placement &p) {
@@ -4121,6 +4269,9 @@ struct GameSession::Impl {
         count = static_cast<std::size_t>(columns * rows);
         return true;
     }
+#if REGML_DSI
+    [[gnu::section(".twl"), gnu::optimize("Os")]]
+#endif
     void remove_spatial_instance(Instance &instance) {
         for (const auto &membership : instance.spatial_cells) {
             const auto found = spatial_grid.find(membership.cell);
@@ -4157,9 +4308,13 @@ struct GameSession::Impl {
             instance.spatial_large = false;
         }
     }
+#if REGML_DSI
+    [[gnu::section(".twl"), gnu::optimize("Os")]]
+#endif
     void insert_spatial_instance(Instance &instance) {
         instance.spatial_cells.clear();
         instance.spatial_large = false;
+        instance.spatial_has_range = false;
         if (!instance.alive)
             return;
         const int sprite = collision_sprite(instance);
@@ -4181,6 +4336,12 @@ struct GameSession::Impl {
             spatial_large_instances.push_back(&instance);
             return;
         }
+        instance.spatial_has_range = true;
+        instance.spatial_sprite = sprite;
+        instance.spatial_l = left;
+        instance.spatial_r = right;
+        instance.spatial_t = top;
+        instance.spatial_b = bottom;
         instance.spatial_cells.reserve(cell_count);
         for (std::int64_t y = top; y <= bottom; ++y)
             for (std::int64_t x = left; x <= right; ++x) {
@@ -4192,11 +4353,16 @@ struct GameSession::Impl {
             }
     }
     void update_spatial_instance(Instance &instance) {
-        if (!spatial_grid_built)
-            return;
+#if REGML_DSI
+        dsi_update_spatial_instance_twl(instance);
+#else
         remove_spatial_instance(instance);
         insert_spatial_instance(instance);
+#endif
     }
+#if REGML_DSI
+    [[gnu::section(".twl"), gnu::optimize("Os")]]
+#endif
     void rebuild_spatial_grid() {
         spatial_grid_built = false;
         spatial_grid.clear();
@@ -4271,6 +4437,11 @@ struct GameSession::Impl {
                                                              bool check_engine) {
         if (symbol_id >= linked.variables.size())
             return nullptr;
+        if (inst && symbol_id < var_meta_.size()) {
+            const auto bf = var_meta_[symbol_id].builtin_field;
+            if (bf != BuiltinField::none)
+                return inst->builtin_by_id(bf);
+        }
         const bool is_global = (!inst && store == &globals);
         const auto name = linked.variables[symbol_id].name;
         Value *value = nullptr;
@@ -4356,9 +4527,56 @@ struct GameSession::Impl {
         InstancePtr other_cur;
         int code;
         std::size_t saved_env_count;
+        const aot::AotHostTable *host = nullptr;
     };
 
-    [[gnu::noinline, gnu::cold]]
+    struct DsiVarMissCacheEntry {
+        const VariableStore *store = nullptr;
+        std::uint32_t symbol = Instruction::no_symbol;
+        std::uint32_t store_size = 0;
+        std::uint32_t store_gen = 0;
+        std::uint32_t death_epoch = 0;
+        std::int32_t def_val = 0;
+    };
+    static constexpr std::size_t kDsiVarMissCacheSize = 16;
+    std::array<DsiVarMissCacheEntry, kDsiVarMissCacheSize> var_miss_cache_{};
+
+    [[gnu::section(".twl.text"), gnu::noinline, gnu::optimize("Os")]]
+    static bool dsi_try_sprite_prop(Impl *impl, const Instance *inst,
+                                    std::string_view name, std::uint64_t *out) noexcept {
+        if (!inst) return false;
+        const bool is_w = (name == "sprite_width");
+        const bool is_h = !is_w && (name == "sprite_height");
+        const bool is_xo = !is_w && !is_h && (name == "sprite_xoffset");
+        const bool is_yo = !is_w && !is_h && !is_xo && (name == "sprite_yoffset");
+        const bool is_in = !is_w && !is_h && !is_xo && !is_yo && (name == "image_number");
+        if (!is_w && !is_h && !is_xo && !is_yo && !is_in) return false;
+        const int id = number(inst->v_sprite_index);
+        double res = 0.0;
+        if (impl->assets.sprite_exists(id)) {
+            const auto &spr = impl->assets.sprite(id);
+            if (is_w) res = static_cast<double>(spr.width) * value_number(inst->v_image_xscale);
+            else if (is_h) res = static_cast<double>(spr.height) * value_number(inst->v_image_yscale);
+            else if (is_xo) res = static_cast<double>(spr.ox) * value_number(inst->v_image_xscale);
+            else if (is_yo) res = static_cast<double>(spr.oy) * value_number(inst->v_image_yscale);
+            else res = static_cast<double>(spr.frames.size());
+        }
+        new (out) Value(narrow_real_to_value(res));
+        return true;
+    }
+
+    [[gnu::section(".twl.text"), gnu::noinline, gnu::optimize("Os")]]
+    static void dsi_emit_missing_target(std::string_view name, std::uint64_t *out) noexcept {
+        Value mv = missing_target_builtin_default(name);
+        if (mv.is_monostate()) {
+            const std::int32_t def = (name.starts_with("u_") || name.starts_with("tex_")) ? -1 : 0;
+            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(def);
+        } else {
+            new (out) Value(std::move(mv));
+        }
+    }
+
+    [[gnu::section(".twl"), gnu::noinline, gnu::cold, gnu::optimize("Os")]]
     static int dsi_aot_get_var_slow(aot::AotCtx *ctx, std::uint32_t insn_idx,
                                     std::uint64_t *out) noexcept {
         try {
@@ -4368,39 +4586,79 @@ struct GameSession::Impl {
             if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
                 return 0;
             const auto scope = regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
-            VariableStore *store = &e.impl->engine;
-            Instance *inst = nullptr;
-            if (scope == -1 || scope == -6) {
-                if (e.self_cur) { inst = e.self_cur.get(); store = &inst->vars; }
-            } else if (scope == -5) {
-                store = &e.impl->globals;
-            } else if (scope == -2) {
-                if (e.other_cur) { inst = e.other_cur.get(); store = &inst->vars; }
-            } else if (scope == -7) {
-                store = &e.scratch->locals;
+            const auto &name = e.impl->linked.variables[sym].name;
+            if (name == "instance_count") {
+                *out = (std::uint64_t{0xFFF80001u} << 32) |
+                       static_cast<std::uint32_t>(static_cast<std::int32_t>(e.impl->instances.size()));
+                return 1;
             }
-            Value *found = nullptr;
-            if (store != &e.scratch->locals) {
-                const auto &name = e.impl->linked.variables[sym].name;
-                if (name == "instance_count") {
-                    *out = (std::uint64_t{0xFFF80001u} << 32) |
-                           static_cast<std::uint32_t>(static_cast<std::int32_t>(e.impl->instances.size()));
+            const bool is_bltn_op = (ins.opcode() == Opcode::push_builtin);
+            if (scope == -7) {
+                const auto it = e.scratch->locals.find(name);
+                if (it == e.scratch->locals.end()) {
+                    *out = Value::kNanBoxPrefix | Value::kTagImm | Value::kImmInt32Subtag;
                     return 1;
                 }
-                found = e.impl->lookup_or_create_store_var(sym, store, inst, false, inst != nullptr);
-                if (found)
-                    e.scratch->variable_cache[sym & VmScratch::kVarCacheMask] = {
-                        store, found, sym, e.scratch->variable_cache_generation,
-                        e.impl->engine.generation(), store->generation()};
-            } else {
-                const auto &name = e.impl->linked.variables[sym].name;
-                const auto it = store->find(name);
-                if (it != store->end())
-                    found = &it->second;
+                const std::uint64_t raw = *reinterpret_cast<const std::uint64_t *>(&it->second);
+                if (static_cast<std::uint32_t>(raw >> 32) < 0xFFF90000u) *out = raw;
+                else new (out) Value(it->second);
+                return 1;
+            }
+            VariableStore *store = &e.impl->engine;
+            Instance *inst = nullptr;
+            bool cache_ok = true;
+            if (scope == -5) {
+                store = &e.impl->globals;
+            } else if (scope == -1 || scope == -6) {
+                if (e.self_cur) { inst = e.self_cur.get(); store = &inst->vars; }
+                else if (is_bltn_op) { store = &e.impl->engine; }
+                else { store = &e.impl->globals; }
+            } else if (scope == -2) {
+                if (!e.other_cur) { dsi_emit_missing_target(name, out); return 1; }
+                inst = e.other_cur.get();
+                store = &inst->vars;
+            } else if (scope == -4) {
+                dsi_emit_missing_target(name, out);
+                return 1;
+            } else if (scope >= 0 || scope == -3) {
+                cache_ok = false;
+                e.impl->visit_target_candidates(scope, [&](const InstancePtr &t) {
+                    if (t->alive && !t->deactivated) {
+                        inst = t.get();
+                        return true;
+                    }
+                    return false;
+                });
+                if (!inst) {
+                    dsi_emit_missing_target(name, out);
+                    return 1;
+                }
+                store = &inst->vars;
+            }
+            if (inst && dsi_try_sprite_prop(e.impl, inst, name, out))
+                return 1;
+            Value *found = e.impl->lookup_or_create_store_var(sym, store, inst, false, inst != nullptr);
+            if (!found && is_bltn_op && inst && store != &e.impl->engine) {
+                const auto eit = e.impl->engine.find(name);
+                if (eit != e.impl->engine.end()) {
+                    const std::uint64_t raw = *reinterpret_cast<const std::uint64_t *>(&eit->second);
+                    if (static_cast<std::uint32_t>(raw >> 32) < 0xFFF90000u) *out = raw;
+                    else new (out) Value(eit->second);
+                    return 1;
+                }
+            }
+            if (found && cache_ok) {
+                e.scratch->variable_cache[sym & VmScratch::kVarCacheMask] = {
+                    store, found, sym, e.scratch->variable_cache_generation,
+                    e.impl->engine.generation(), store->generation()};
             }
             if (!found) {
-                const auto &name = e.impl->linked.variables[sym].name;
                 const std::int32_t def = (name.starts_with("u_") || name.starts_with("tex_")) ? -1 : 0;
+                if (cache_ok && !(is_bltn_op && inst)) {
+                    e.impl->var_miss_cache_[sym & (kDsiVarMissCacheSize - 1)] = {
+                        store, sym, static_cast<std::uint32_t>(store->size()),
+                        store->generation(), e.impl->store_death_epoch, def};
+                }
                 *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(def);
             } else {
                 const std::uint64_t raw = *reinterpret_cast<const std::uint64_t *>(found);
@@ -4418,26 +4676,31 @@ struct GameSession::Impl {
     [[gnu::section(".itcm"), gnu::target("arm"), gnu::noinline]]
     static int dsi_aot_get_var_itcm(aot::AotCtx *ctx, std::uint32_t insn_idx,
                                     std::uint64_t *out) noexcept {
-        auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
-        const auto &ins = e.program->instructions[insn_idx];
+        const auto &ins = static_cast<const Instruction *>(ctx->insns)[insn_idx];
         const auto sym = ins.symbol_id;
-        if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
-            return 0;
         const auto scope = static_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
-        VariableStore *store = &e.impl->engine;
+        VariableStore *store;
         if (scope == -1 || scope == -6) {
-            if (e.self_cur) store = &e.self_cur.get()->vars;
+            if (!ctx->self_store)
+                return dsi_aot_get_var_slow(ctx, insn_idx, out);
+            store = static_cast<VariableStore *>(const_cast<void *>(ctx->self_store));
         } else if (scope == -5) {
-            store = &e.impl->globals;
+            store = static_cast<VariableStore *>(const_cast<void *>(ctx->global_store));
         } else if (scope == -2) {
-            if (e.other_cur) store = &e.other_cur.get()->vars;
-        } else if (scope == -7) {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            if (!e.other_cur)
+                return dsi_aot_get_var_slow(ctx, insn_idx, out);
+            store = &e.other_cur.get()->vars;
+        } else {
+            // pos scopes r objects/ids... do not dump them into engine or every battle box becomes (5,5)-(0,0)
             return dsi_aot_get_var_slow(ctx, insn_idx, out);
         }
-        auto &vc = e.scratch->variable_cache[sym & VmScratch::kVarCacheMask];
+        auto *vc_base = const_cast<VmScratch::VariableCacheEntry *>(
+            static_cast<const VmScratch::VariableCacheEntry *>(ctx->var_cache));
+        const auto &vc = vc_base[sym & VmScratch::kVarCacheMask];
         if (vc.store == store && vc.symbol == sym &&
-            vc.generation == e.scratch->variable_cache_generation &&
-            vc.engine_size == e.impl->engine.generation() &&
+            vc.generation == ctx->var_cache_gen &&
+            vc.engine_size == *ctx->engine_gen_ptr &&
             vc.store_generation == store->generation()) {
             const std::uint64_t raw = *reinterpret_cast<const std::uint64_t *>(vc.value);
             if (static_cast<std::uint32_t>(raw >> 32) < 0xFFF90000u) {
@@ -4447,10 +4710,19 @@ struct GameSession::Impl {
             new (out) Value(*vc.value);
             return 1;
         }
+        auto *impl = static_cast<DsiAotCallEnv *>(ctx->env)->impl;
+        const auto &mc = impl->var_miss_cache_[sym & (kDsiVarMissCacheSize - 1)];
+        if (mc.store == store && mc.symbol == sym &&
+            mc.death_epoch == impl->store_death_epoch &&
+            mc.store_size == static_cast<std::uint32_t>(store->size()) &&
+            mc.store_gen == store->generation()) {
+            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(mc.def_val);
+            return 1;
+        }
         return dsi_aot_get_var_slow(ctx, insn_idx, out);
     }
 
-    [[gnu::noinline, gnu::cold]]
+    [[gnu::section(".twl"), gnu::noinline, gnu::cold, gnu::optimize("Os")]]
     static int dsi_aot_set_var_slow(aot::AotCtx *ctx, std::uint32_t insn_idx,
                                     const std::uint64_t *in) noexcept {
         try {
@@ -4460,14 +4732,56 @@ struct GameSession::Impl {
             if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
                 return 0;
             const auto scope = regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+            const auto &sym_info = e.impl->linked.variables[sym];
+            const auto &name = sym_info.name;
+            auto apply_inst_write = [&](Instance *target) {
+                Value *sp = e.impl->lookup_or_create_store_var(sym, &target->vars, target, true, true);
+                if (!sp) return;
+                const std::uint64_t in_raw = *in;
+                const std::uint64_t dst_raw = *reinterpret_cast<const std::uint64_t *>(sp);
+                if (static_cast<std::uint32_t>(in_raw >> 32) < 0xFFF90000u &&
+                    static_cast<std::uint32_t>(dst_raw >> 32) < 0xFFF90000u) {
+                    *reinterpret_cast<std::uint64_t *>(sp) = in_raw;
+                } else {
+                    *sp = *reinterpret_cast<const Value *>(in);
+                }
+                if (sym_info.write_side_effect) {
+                    if (name == "speed" || name == "direction") {
+                        double c = 1.0, s = 0.0;
+                        fast_sincos_deg(value_number(target->v_direction), c, s);
+                        const double spd = value_number(target->v_speed);
+                        target->v_hspeed = spd * c;
+                        target->v_vspeed = -spd * s;
+                    } else if (name == "hspeed" || name == "vspeed") {
+                        const double h = value_number(target->v_hspeed);
+                        const double v = value_number(target->v_vspeed);
+                        update_polar_from_velocity(h, v, target->v_speed, target->v_direction);
+                    }
+                    e.impl->note_instance_geometry_write_inst(target, name);
+                }
+            };
+            if (scope == -4) return 1;
+            if (scope >= 0 || scope == -3) {
+                e.impl->visit_target_candidates(scope, [&](const InstancePtr &target) {
+                    if (target->alive && !target->deactivated) {
+                        apply_inst_write(target.get());
+                        return scope >= 100000;
+                    }
+                    return false;
+                });
+                return 1;
+            }
             VariableStore *store = &e.impl->engine;
             Instance *inst = nullptr;
             if (scope == -1 || scope == -6) {
                 if (e.self_cur) { inst = e.self_cur.get(); store = &inst->vars; }
+                else if (ins.opcode() == Opcode::pop && scope == -1) { store = &e.impl->globals; }
             } else if (scope == -5) {
                 store = &e.impl->globals;
             } else if (scope == -2) {
-                if (e.other_cur) { inst = e.other_cur.get(); store = &inst->vars; }
+                if (!e.other_cur) return 1;
+                inst = e.other_cur.get();
+                store = &inst->vars;
             } else if (scope == -7) {
                 store = &e.scratch->locals;
             }
@@ -4505,15 +4819,16 @@ struct GameSession::Impl {
                 const auto &name = e.impl->linked.variables[sym].name;
                 if (name == "speed" || name == "direction") {
                     double c = 1.0, s = 0.0;
-                    fast_sincos_deg(value_number(store->at("direction")), c, s);
-                    const double spd = value_number(store->at("speed"));
-                    (*store)["hspeed"] = spd * c;
-                    (*store)["vspeed"] = -spd * s;
+                    fast_sincos_deg(value_number(inst->v_direction), c, s);
+                    const double spd = value_number(inst->v_speed);
+                    inst->v_hspeed = spd * c;
+                    inst->v_vspeed = -spd * s;
                 } else if (name == "hspeed" || name == "vspeed") {
-                    const double h = value_number(store->at("hspeed"));
-                    const double v = value_number(store->at("vspeed"));
-                    update_polar_from_velocity(h, v, (*store)["speed"], (*store)["direction"]);
+                    const double h = value_number(inst->v_hspeed);
+                    const double v = value_number(inst->v_vspeed);
+                    update_polar_from_velocity(h, v, inst->v_speed, inst->v_direction);
                 }
+                e.impl->note_instance_geometry_write_inst(inst, name);
             }
             return 1;
         } catch (...) {
@@ -4527,27 +4842,31 @@ struct GameSession::Impl {
         auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
         const auto &ins = e.program->instructions[insn_idx];
         const auto sym = ins.symbol_id;
-        if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
-            return 0;
         const auto scope = static_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
         VariableStore *store = &e.impl->engine;
         Instance *inst = nullptr;
         if (scope == -1 || scope == -6) {
-            if (e.self_cur) { inst = e.self_cur.get(); store = &inst->vars; }
+            if (!e.self_cur) return dsi_aot_set_var_slow(ctx, insn_idx, in);
+            inst = e.self_cur.get();
+            store = &inst->vars;
         } else if (scope == -5) {
             store = &e.impl->globals;
         } else if (scope == -2) {
-            if (e.other_cur) { inst = e.other_cur.get(); store = &inst->vars; }
-        } else if (scope == -7) {
+            if (!e.other_cur) return 1;
+            inst = e.other_cur.get();
+            store = &inst->vars;
+        } else {
             return dsi_aot_set_var_slow(ctx, insn_idx, in);
         }
-        if (store == &e.impl->engine || (inst && e.impl->linked.variables[sym].write_side_effect))
+        if (store == &e.impl->engine)
             return dsi_aot_set_var_slow(ctx, insn_idx, in);
         auto &vc = e.scratch->variable_cache[sym & VmScratch::kVarCacheMask];
         if (vc.store == store && vc.symbol == sym &&
             vc.generation == e.scratch->variable_cache_generation &&
             vc.engine_size == e.impl->engine.generation() &&
             vc.store_generation == store->generation()) {
+            if (inst && e.impl->linked.variables[sym].write_side_effect)
+                return dsi_aot_set_var_slow(ctx, insn_idx, in);
             Value *slot_ptr = vc.value;
             const std::uint64_t in_raw = *in;
             const std::uint64_t dst_raw = *reinterpret_cast<const std::uint64_t *>(slot_ptr);
@@ -4560,7 +4879,7 @@ struct GameSession::Impl {
         return dsi_aot_set_var_slow(ctx, insn_idx, in);
     }
 
-    [[gnu::noinline, gnu::cold]]
+    [[gnu::section(".twl"), gnu::noinline, gnu::cold, gnu::optimize("Os")]]
     static int dsi_aot_binop_val_slow(aot::AotCtx *ctx, std::uint32_t insn_idx,
                                       const std::uint64_t *a, const std::uint64_t *b,
                                       std::uint64_t *out) noexcept {
@@ -4634,24 +4953,33 @@ struct GameSession::Impl {
             const std::int32_t ia = static_cast<std::int32_t>(ra);
             const std::int32_t ib = static_cast<std::int32_t>(rb);
             std::int32_t ri = 0;
-            bool ok = true;
             switch (op) {
             case Opcode::add:
-                ok = !__builtin_add_overflow(ia, ib, &ri);
+                if (__builtin_add_overflow(ia, ib, &ri)) [[unlikely]]
+                    return dsi_aot_binop_val_slow(ctx, insn_idx, a, b, out);
                 break;
             case Opcode::sub:
-                ok = !__builtin_sub_overflow(ia, ib, &ri);
+                if (__builtin_sub_overflow(ia, ib, &ri)) [[unlikely]]
+                    return dsi_aot_binop_val_slow(ctx, insn_idx, a, b, out);
                 break;
             case Opcode::mul:
-                ok = !__builtin_mul_overflow(ia, ib, &ri);
+                if (__builtin_mul_overflow(ia, ib, &ri)) [[unlikely]]
+                    return dsi_aot_binop_val_slow(ctx, insn_idx, a, b, out);
                 break;
             case Opcode::div:
                 if (ib == 2) {
                     if ((ia & 1) == 0) {
                         ri = ia >> 1;
                     } else {
-                        const double dr = static_cast<double>(ia) * 0.5;
-                        *out = regml::bit_cast<std::uint64_t>(dr);
+                        const std::uint32_t sign = static_cast<std::uint32_t>(ia) & 0x80000000u;
+                        const std::uint32_t mag = sign ? (0u - static_cast<std::uint32_t>(ia))
+                                                       : static_cast<std::uint32_t>(ia);
+                        const int lz = __builtin_clz(mag);
+                        const std::uint32_t exp = static_cast<std::uint32_t>((1022 + 31) - lz);
+                        const std::uint32_t frac = (mag << lz) & 0x7FFFFFFFu;
+                        const std::uint32_t hi = sign | (exp << 20) | (frac >> 11);
+                        const std::uint32_t lo = frac << 21;
+                        *out = (static_cast<std::uint64_t>(hi) << 32) | lo;
                         return 1;
                     }
                 } else if (ib != 0 && !(ia == INT32_MIN && ib == -1)) {
@@ -4664,18 +4992,18 @@ struct GameSession::Impl {
                         return 1;
                     }
                 } else {
-                    ok = false;
+                    return dsi_aot_binop_val_slow(ctx, insn_idx, a, b, out);
                 }
                 break;
             case Opcode::rem:
                 if (ib == 0) return 0;
                 if (!(ia == INT32_MIN && ib == -1)) ri = ia / ib;
-                else ok = false;
+                else return dsi_aot_binop_val_slow(ctx, insn_idx, a, b, out);
                 break;
             case Opcode::mod:
                 if (ib == 0) return 0;
                 if (!(ia == INT32_MIN && ib == -1)) ri = ia % ib;
-                else ok = false;
+                else return dsi_aot_binop_val_slow(ctx, insn_idx, a, b, out);
                 break;
             case Opcode::bit_and: ri = ia & ib; break;
             case Opcode::bit_or: ri = ia | ib; break;
@@ -4690,15 +5018,13 @@ struct GameSession::Impl {
             default:
                 return 0;
             }
-            if (ok) {
-                *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(ri);
-                return 1;
-            }
+            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(ri);
+            return 1;
         }
         return dsi_aot_binop_val_slow(ctx, insn_idx, a, b, out);
     }
 
-    [[gnu::noinline, gnu::cold]]
+    [[gnu::section(".twl"), gnu::noinline, gnu::cold, gnu::optimize("Os")]]
     static int dsi_aot_cmp_val_slow(aot::AotCtx *ctx, std::uint32_t cmp_op,
                                     const std::uint64_t *a, const std::uint64_t *b,
                                     std::int32_t *out_bool) noexcept {
@@ -4767,7 +5093,7 @@ struct GameSession::Impl {
         return dsi_aot_cmp_val_slow(ctx, cmp_op, a, b, out_bool);
     }
 
-    [[gnu::noinline, gnu::cold]]
+    [[gnu::section(".twl"), gnu::noinline, gnu::cold, gnu::optimize("Os")]]
     static int dsi_aot_conv_val_slow(aot::AotCtx *ctx, std::uint32_t insn_idx,
                                      const std::uint64_t *a, std::uint64_t *out) noexcept {
         try {
@@ -4818,24 +5144,938 @@ struct GameSession::Impl {
         }
         return dsi_aot_conv_val_slow(ctx, insn_idx, a, out);
     }
+
+    [[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+    static bool dsi_tc_compute_key(Instance *inst, double draw_alpha,
+                                   std::uint64_t &out_key) noexcept {
+        if (!inst || !inst->alive)
+            return false;
+        if (const auto it_sh = inst->vars.find("shake"); it_sh != inst->vars.end()) {
+            const double shk = value_number(it_sh->second);
+            if (shk > 0.0 && shk != 38.0) return false;
+        }
+        const auto it_mf = inst->vars.find("myfont");
+        const auto it_mc = inst->vars.find("mycolor");
+        if (it_mf == inst->vars.end() || it_mc == inst->vars.end())
+            return false;
+        auto mix = [](std::uint64_t h, std::uint64_t v) noexcept {
+            v ^= v >> 30; v *= 0xbf58476d1ce4e5b9ULL;
+            v ^= v >> 27; v *= 0x94d049bb133111ebULL;
+            v ^= v >> 31; return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        };
+        auto hash_val = [&](std::uint64_t h, const Value &v) noexcept {
+            if (v.is_int32())
+                return mix(h, static_cast<std::uint64_t>(static_cast<std::int64_t>(v.as_int32())));
+            if (v.is_double())
+                return mix(h, regml::bit_cast<std::uint64_t>(v.as_double()));
+            if (v.is_pkg_string()) {
+                std::uint64_t sh = 14695981039346656037ULL;
+                for (unsigned char c : v.as_pkg_string().value) { sh ^= c; sh *= 1099511628211ULL; }
+                return mix(h, sh);
+            }
+            if (const auto *st = value_get_if<std::string>(&v)) {
+                std::uint64_t sh = 14695981039346656037ULL;
+                for (unsigned char c : *st) { sh ^= c; sh *= 1099511628211ULL; }
+                return mix(h, sh);
+            }
+            return mix(h, 0xA5A5A5A5ULL);
+        };
+        std::uint64_t key = mix(static_cast<std::uint64_t>(inst->object), 0xC11C11ULL);
+        key = mix(key, regml::bit_cast<std::uint64_t>(value_number(inst->v_x)));
+        key = mix(key, regml::bit_cast<std::uint64_t>(value_number(inst->v_y)));
+        key = mix(key, regml::bit_cast<std::uint64_t>(draw_alpha));
+        key = mix(key, regml::bit_cast<std::uint64_t>(value_number(inst->v_image_alpha)));
+        key = hash_val(key, it_mf->second);
+        key = hash_val(key, it_mc->second);
+        for (std::string_view nm : {"stringpos", "mystring", "originalstring", "writingx", "writingy", "stringlen"}) {
+            if (const auto it = inst->vars.find(nm); it != inst->vars.end())
+                key = hash_val(key, it->second);
+        }
+        out_key = key;
+        return true;
+    }
+    [[gnu::section(".twl.text"), gnu::noinline, gnu::optimize("Os")]]
+    static bool dsi_quads_safe_to_sort(const DsiStaticTileQuad *quads, std::size_t n, bool use_chunk) noexcept {
+        if (n <= 1) return false;
+        if (n <= 32) {
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto &a = quads[i];
+                if (a.gl_id <= 0 || a.w_q8 == 0 || a.h_q8 == 0) continue;
+                const std::int32_t ax0 = a.w_q8 >= 0 ? a.rx_q8 : a.rx_q8 + a.w_q8;
+                const std::int32_t ax1 = a.w_q8 >= 0 ? a.rx_q8 + a.w_q8 : a.rx_q8;
+                const std::int32_t ay0 = a.h_q8 >= 0 ? a.ry_q8 : a.ry_q8 + a.h_q8;
+                const std::int32_t ay1 = a.h_q8 >= 0 ? a.ry_q8 + a.h_q8 : a.ry_q8;
+                const std::int32_t ac = use_chunk ? ((a.rx_q8 + (a.w_q8 >> 1)) >> 16) : 0;
+                for (std::size_t j = i + 1; j < n; ++j) {
+                    const auto &b = quads[j];
+                    if (b.gl_id <= 0 || b.w_q8 == 0 || b.h_q8 == 0) continue;
+                    const std::int32_t bc = use_chunk ? ((b.rx_q8 + (b.w_q8 >> 1)) >> 16) : 0;
+                    if (ac == bc && a.gl_id == b.gl_id && a.tint == b.tint) continue;
+                    const std::int32_t bx0 = b.w_q8 >= 0 ? b.rx_q8 : b.rx_q8 + b.w_q8;
+                    const std::int32_t bx1 = b.w_q8 >= 0 ? b.rx_q8 + b.w_q8 : b.rx_q8;
+                    if (ax0 >= bx1 || bx0 >= ax1) continue;
+                    const std::int32_t by0 = b.h_q8 >= 0 ? b.ry_q8 : b.ry_q8 + b.h_q8;
+                    const std::int32_t by1 = b.h_q8 >= 0 ? b.ry_q8 + b.h_q8 : b.ry_q8;
+                    if (ay0 < by1 && by0 < ay1) return false;
+                }
+            }
+            return true;
+        }
+        struct SpanItem { std::int32_t x0, x1, y0, y1, ch, gl; unsigned tint; };
+        std::vector<SpanItem> items;
+        items.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto &q = quads[i];
+            if (q.gl_id <= 0 || q.w_q8 == 0 || q.h_q8 == 0) continue;
+            const std::int32_t x0 = q.w_q8 >= 0 ? q.rx_q8 : q.rx_q8 + q.w_q8;
+            const std::int32_t x1 = q.w_q8 >= 0 ? q.rx_q8 + q.w_q8 : q.rx_q8;
+            const std::int32_t y0 = q.h_q8 >= 0 ? q.ry_q8 : q.ry_q8 + q.h_q8;
+            const std::int32_t y1 = q.h_q8 >= 0 ? q.ry_q8 + q.h_q8 : q.ry_q8;
+            const std::int32_t ch = use_chunk ? ((q.rx_q8 + (q.w_q8 >> 1)) >> 16) : 0;
+            items.push_back({x0, x1, y0, y1, ch, q.gl_id, q.tint});
+        }
+        std::sort(items.begin(), items.end(), [](const SpanItem &a, const SpanItem &b) {
+            return a.x0 < b.x0;
+        });
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const auto &a = items[i];
+            for (std::size_t j = i + 1; j < items.size() && items[j].x0 < a.x1; ++j) {
+                const auto &b = items[j];
+                if (a.ch == b.ch && a.gl == b.gl && a.tint == b.tint) continue;
+                if (a.y0 < b.y1 && b.y0 < a.y1) return false;
+            }
+        }
+        return true;
+    }
+    [[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+    static bool dsi_cull_sprite_offscreen(const GameAssets::Sprite &sp, double dx, double dy,
+                                          double sx, double sy, double ang,
+                                          double vx, double vy, double vw, double vh) noexcept {
+        const double asx = std::abs(sx), asy = std::abs(sy);
+        if (ang == 0.0) {
+            const double w = asx * static_cast<double>(sp.width);
+            const double h = asy * static_cast<double>(sp.height);
+            const double ox_l = -static_cast<double>(sp.ox) * sx;
+            const double oy_l = -static_cast<double>(sp.oy) * sy;
+            const double x0 = (sx < 0.0) ? (dx + ox_l - w) : (dx + ox_l);
+            const double y0 = (sy < 0.0) ? (dy + oy_l - h) : (dy + oy_l);
+            const double x1 = x0 + w;
+            const double y1 = y0 + h;
+            return (x1 < vx || x0 > vx + vw || y1 < vy || y0 > vy + vh);
+        }
+        const double mx = static_cast<double>(std::max(sp.ox, sp.width - sp.ox)) * asx;
+        const double my = static_cast<double>(std::max(sp.oy, sp.height - sp.oy)) * asy;
+        const double rad = std::hypot(mx, my);
+        return (dx + rad < vx || dx - rad > vx + vw || dy + rad < vy || dy - rad > vy + vh);
+    }
+    [[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+    void dsi_update_spatial_instance_twl(Instance &instance) {
+        if (!spatial_grid_built)
+            return;
+        if (instance.alive && instance.spatial_has_range) {
+            const int sp = collision_sprite(instance);
+            if (sp == instance.spatial_sprite && sp >= 0 && assets.sprite_exists(sp)) {
+                const auto box = bounds(instance, sp);
+                std::int32_t l = 0, r = 0, t = 0, b = 0;
+                if (box.valid && collision_cell_range(box, l, r, t, b) &&
+                    l == instance.spatial_l && r == instance.spatial_r &&
+                    t == instance.spatial_t && b == instance.spatial_b)
+                    return;
+            }
+        }
+        remove_spatial_instance(instance);
+        insert_spatial_instance(instance);
+    }
+    [[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+    static bool dsi_aot_draw_text_fast(Impl *impl, const std::uint64_t *args, std::uint32_t argc) noexcept {
+        const std::uint64_t rs = (argc == 3) ? args[0] : args[3];
+        const std::uint32_t hs = static_cast<std::uint32_t>(rs >> 32);
+        if (hs == 0xFFF80003u)
+            return true;
+        if (hs != 0xFFF80004u)
+            return false;
+        const unsigned char ch_u = static_cast<unsigned char>(rs & 0xFFu);
+        if (ch_u == ' ')
+            return true;
+        if (impl->halign == 0 && impl->valign == 0 && impl->surface_target == 0) {
+            const bool ang_zero = (argc == 3) ||
+                                  (args[0] == (std::uint64_t{0xFFF80001u} << 32)) ||
+                                  ((args[0] << 1) == 0);
+            if (ang_zero) {
+                constexpr std::uint64_t kImmInt1 = (std::uint64_t{0xFFF80001u} << 32) | 1u;
+                const std::uint64_t sx_raw = (argc == 6) ? args[2] : kImmInt1;
+                const std::uint64_t sy_raw = (argc == 6) ? args[1] : kImmInt1;
+                if (dsi_draw_text_char_fast(&impl->assets, impl->canvas, impl->draw_font,
+                                            ch_u, args[argc - 1], args[argc - 2],
+                                            impl->draw_color, impl->draw_alpha, sx_raw, sy_raw))
+                    return true;
+            }
+        }
+        auto to_num = [] [[gnu::always_inline]] (std::uint64_t raw) noexcept -> double {
+            const std::uint32_t h = static_cast<std::uint32_t>(raw >> 32);
+            return (h == 0xFFF80001u) ? static_cast<double>(static_cast<std::int32_t>(raw))
+                                      : regml::bit_cast<double>(raw);
+        };
+        for (std::uint32_t k = 0; k < argc; ++k) {
+            if (k != argc - 3 && static_cast<std::uint32_t>(args[k] >> 32) > 0xFFF80001u)
+                return false;
+        }
+        const char ch = static_cast<char>(ch_u);
+        const double x = to_num(args[argc - 1]);
+        const double y = to_num(args[argc - 2]);
+        const double sx = (argc == 6) ? to_num(args[2]) : 1.0;
+        const double sy = (argc == 6) ? to_num(args[1]) : 1.0;
+        const double ang = (argc == 6) ? to_num(args[0]) : 0.0;
+        impl->assets.draw_text(impl->surface_target == 0 ? impl->canvas : impl->fast_builtin_canvas(),
+                               impl->draw_font,
+                               x, y, std::string_view(&ch, 1),
+                               impl->draw_color, impl->draw_alpha, impl->halign, impl->valign,
+                               sx, sy, ang);
+        return true;
+    }
+
+    [[gnu::noinline, gnu::cold, gnu::optimize("Os")]]
+    static std::int32_t dsi_aot_surface_dim_miss(Impl *impl, int id, bool want_w) noexcept {
+        const auto sit = impl->surfaces.find(id);
+        if (sit == impl->surfaces.end())
+            return -1;
+        impl->cached_surface_id = id;
+        impl->cached_surface_w = sit->second.width();
+        impl->cached_surface_h = sit->second.height();
+        return want_w ? impl->cached_surface_w : impl->cached_surface_h;
+    }
+
+    [[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+    static int dsi_aot_call_fn_slow(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                    std::uint64_t *args, std::uint32_t argc,
+                                    std::uint64_t *out) noexcept {
+        try {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            const auto &ins = e.program->instructions[insn_idx];
+            if (ins.symbol_id == Instruction::no_symbol ||
+                ins.symbol_id >= e.impl->function_targets_.size())
+                return 0;
+            const auto &target = e.impl->function_targets_[ins.symbol_id];
+            auto release_arg = [](std::uint64_t *slot) noexcept {
+                if (static_cast<std::uint32_t>((*slot) >> 32) >= 0xFFF90000u) {
+                    reinterpret_cast<Value *>(slot)->~Value();
+                    new (slot) Value();
+                }
+            };
+            if (target.script_code >= 0 && argc <= 4 && e.host &&
+                !e.impl->gmrt_project && e.impl->depth < 127) {
+                const int sub_code = target.script_code;
+                struct SubAotCache {
+                    const Impl *owner = nullptr;
+                    int code = -1;
+                    const DsiAotEntryRuntime *entry = nullptr;
+                    const Program *prog = nullptr;
+                    ProgramExecMeta *meta = nullptr;
+                };
+                static SubAotCache s_sub_cache[2]{};
+                auto &sc = s_sub_cache[sub_code & 1];
+                const DsiAotEntryRuntime *sub_entry = nullptr;
+                const Program *sub_prog_ptr = nullptr;
+                ProgramExecMeta *sub_meta = nullptr;
+                if (sc.owner == e.impl && sc.code == sub_code && sc.entry &&
+                    sc.prog && !sc.prog->instructions.empty() && sc.meta &&
+                    sc.meta->code == sub_code &&
+                    sc.entry->expected_local_count == sc.meta->local_slot_count) {
+                    sub_entry = sc.entry;
+                    sub_prog_ptr = sc.prog;
+                    sub_meta = sc.meta;
+                } else if (const auto *found_e = e.impl->dsi_aot.find_entry(static_cast<std::uint32_t>(sub_code))) {
+                    const auto &sub_skel = e.impl->linked.program_skeleton(static_cast<std::size_t>(sub_code));
+                    if (found_e->hash_state == 0) {
+                        const auto raw_cb = e.impl->package.code_bytes(static_cast<std::size_t>(sub_code));
+                        const auto h = aot::fnv1a64(raw_cb.data(), raw_cb.size());
+                        found_e->hash_state = (h == found_e->bytecode_hash) ? 1 : 2;
+                    }
+                    if (sub_skel.byte_length > 0 && sub_skel.byte_length <= 32768 &&
+                        found_e->hash_state == 1 &&
+                        e.impl->package.code()[static_cast<std::size_t>(sub_code)].entry_offset == 0) {
+                        const auto &sp_ref = e.impl->linked.program(e.impl->package, static_cast<std::size_t>(sub_code));
+                        auto *sm = e.impl->ensure_program_exec_meta(sub_code, sp_ref);
+                        if (sm && !sm->needs_argument_map &&
+                            sm->local_slot_count <= VmScratch::kMaxLocalSlots &&
+                            found_e->expected_local_count == sm->local_slot_count) {
+                            sub_entry = found_e;
+                            sub_prog_ptr = &sp_ref;
+                            sub_meta = sm;
+                            sc = {e.impl, sub_code, found_e, &sp_ref, sm};
+                        }
+                    }
+                }
+                if (sub_entry) {
+                    const auto &sub_prog = *sub_prog_ptr;
+                    const std::size_t saved_depth = e.impl->depth;
+                    e.impl->depth = saved_depth + 1;
+                    auto &sub_scratch = e.impl->scratch_at(saved_depth);
+                    sub_scratch.local_slot_used = 0;
+                    sub_scratch.call_argument_count = argc;
+                    for (std::uint32_t ai = 0; ai < argc; ++ai) {
+                        const std::uint64_t raw_a = args[argc - 1 - ai];
+                        for (std::size_t v = 0; v < 2; ++v) {
+                            const auto sl = sub_meta->arg_slots[ai][v];
+                            if (sl == ProgramExecMeta::kNoLocalSlot) continue;
+                            if (static_cast<std::uint32_t>(raw_a >> 32) < 0xFFF90000u)
+                                *reinterpret_cast<std::uint64_t *>(&sub_scratch.local_slots[sl]) = raw_a;
+                            else
+                                sub_scratch.local_slots[sl] = *reinterpret_cast<const Value *>(&args[argc - 1 - ai]);
+                            sub_scratch.local_slot_present[sl >> 6] |= (std::uint64_t{1} << (sl & 63));
+                            if (static_cast<std::size_t>(sl) + 1 > sub_scratch.local_slot_used)
+                                sub_scratch.local_slot_used = static_cast<std::size_t>(sl) + 1;
+                        }
+                    }
+                    if (sub_scratch.variable_cache_death_epoch != e.impl->store_death_epoch ||
+                        sub_scratch.variable_cache_generation == 0) {
+                        sub_scratch.variable_cache_death_epoch = e.impl->store_death_epoch;
+                        if (++sub_scratch.variable_cache_generation == 0) {
+                            std::fill_n(&sub_scratch.variable_cache[0], VmScratch::kVarCacheSize,
+                                        VmScratch::VariableCacheEntry{});
+                            sub_scratch.variable_cache_generation = 1;
+                        }
+                    }
+                    DsiAotCallEnv sub_env{e.impl, &sub_prog, sub_meta, &sub_scratch,
+                                          e.self_cur, e.other_cur, sub_code,
+                                          sub_scratch.environment_count, e.host};
+                    aot::AotCtx sub_ctx{};
+                    sub_ctx.local_slots = reinterpret_cast<std::uint64_t *>(sub_scratch.local_slots);
+                    sub_ctx.local_present = sub_scratch.local_slot_present;
+                    sub_ctx.budget = static_cast<std::uint32_t>(e.impl->event_budget);
+                    sub_ctx.env = &sub_env;
+                    sub_ctx.insns = sub_prog.instructions.data();
+                    sub_ctx.var_cache = sub_scratch.variable_cache;
+                    sub_ctx.var_cache_gen = sub_scratch.variable_cache_generation;
+                    sub_ctx.engine_gen_ptr = e.impl->engine.generation_ptr();
+                    sub_ctx.self_store = e.self_cur ? &e.self_cur->vars : nullptr;
+                    sub_ctx.self_gen_ptr = e.self_cur ? e.self_cur->vars.generation_ptr() : nullptr;
+                    sub_ctx.global_store = &e.impl->globals;
+                    sub_ctx.global_gen_ptr = e.impl->globals.generation_ptr();
+                    const std::uint32_t sub_res = sub_entry->fn(e.host, &sub_ctx, 0);
+                    if (sub_scratch.local_slot_used != 0) {
+                        const std::size_t used = sub_scratch.local_slot_used;
+                        for (std::size_t li = 0; li < used; ++li) {
+                            auto *slot_raw = reinterpret_cast<std::uint64_t *>(&sub_scratch.local_slots[li]);
+                            if (static_cast<std::uint32_t>((*slot_raw) >> 32) < 0xFFF90000u)
+                                *slot_raw = Value::kImmMonostate;
+                            else
+                                sub_scratch.local_slots[li] = std::monostate{};
+                        }
+                        const std::size_t words = (used + 63) >> 6;
+                        for (std::size_t wi = 0; wi < words; ++wi)
+                            sub_scratch.local_slot_present[wi] = 0;
+                        sub_scratch.local_slot_used = 0;
+                    }
+                    e.impl->depth = saved_depth;
+                    if (sub_res == aot::kDone) {
+                        for (std::uint32_t ai = 0; ai < argc; ++ai)
+                            release_arg(&args[ai]);
+                        extern std::uint32_t g_dsi_aot_ok;
+                        ++g_dsi_aot_ok;
+                        e.impl->instruction_count += sub_entry->compiled_ops;
+                        e.impl->event_budget += sub_entry->compiled_ops;
+                        *out = Value::kImmMonostate;
+                        return 1;
+                    }
+
+                }
+            }
+            auto &call_args = e.scratch->arguments;
+            const std::size_t saved_argc = call_args.size();
+            for (std::uint32_t i = 0; i < argc; ++i)
+                call_args.emplace_back(*reinterpret_cast<const Value *>(&args[argc - 1 - i]));
+            for (std::uint32_t i = 0; i < argc; ++i)
+                release_arg(&args[i]);
+            std::span<const Value> arg_span(call_args.data() + saved_argc, argc);
+            Value res;
+            if (target.script_code >= 0) {
+                res = e.impl->execute(target.script_code, e.self_cur, arg_span, e.other_cur, {});
+            } else if (target.builtin) {
+                const auto &fn_name = e.impl->linked.functions[ins.symbol_id].name;
+                res = (e.impl->*target.builtin)(fn_name, arg_span, e.self_cur, e.other_cur, {});
+            } else {
+                const auto &fn_name = e.impl->linked.functions[ins.symbol_id].name;
+                res = e.impl->call(fn_name, arg_span, e.self_cur, e.other_cur, {}, target.builtin_index);
+            }
+            call_args.resize(saved_argc);
+            new (out) Value(std::move(res));
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    [[gnu::noinline, gnu::optimize("Os")]]
+    static int dsi_aot_call_fn_fast(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                    std::uint64_t *args, std::uint32_t argc,
+                                    std::uint64_t *out) noexcept {
+        auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+        const auto &ins = static_cast<const Instruction *>(ctx->insns)[insn_idx];
+        const auto sym = ins.symbol_id;
+        if (sym >= e.impl->function_targets_.size())
+            return 0;
+        const auto &target = e.impl->function_targets_[sym];
+        const FastBuiltinId fid = target.fast_id;
+        if (fid == FastBuiltinId::none)
+            return dsi_aot_call_fn_slow(ctx, insn_idx, args, argc, out);
+        switch (fid) {
+        case FastBuiltinId::string_char_at: {
+            if (argc != 2) break;
+            const std::uint64_t raw1 = args[1];
+            const std::uint32_t hi1 = static_cast<std::uint32_t>(raw1 >> 32);
+            const std::uint64_t raw0 = args[0];
+            const std::uint32_t hi0 = static_cast<std::uint32_t>(raw0 >> 32);
+            std::int32_t raw_idx;
+            if (hi0 == 0xFFF80001u)
+                raw_idx = static_cast<std::int32_t>(raw0);
+            else if (hi0 < 0xFFF80000u)
+                raw_idx = static_cast<std::int32_t>(regml::bit_cast<double>(raw0));
+            else
+                break;
+            const int at = raw_idx > 1 ? raw_idx - 1 : 0;
+            if (hi1 == 0xFFF80003u) {
+                *out = Value::kImmPkgEmpty;
+                return 1;
+            }
+            if (hi1 == 0xFFF80004u) {
+                *out = (at == 0) ? raw1 : Value::kImmPkgEmpty;
+                return 1;
+            }
+            const std::uint32_t tag1 = hi1 & 0xFFFF0000u;
+            if (tag1 == 0xFFF90000u || tag1 == 0xFFFA0000u) {
+                const std::string_view sv =
+                    (tag1 == 0xFFF90000u)
+                        ? reinterpret_cast<const Value *>(&args[1])->as_heap_string()
+                        : reinterpret_cast<const PkgStringBox *>(
+                              static_cast<std::uintptr_t>(raw1 & Value::kPayloadMask))->value;
+                const std::uint64_t packed =
+                    (at >= 0 && static_cast<std::size_t>(at) < sv.size())
+                        ? (Value::kNanBoxPrefix | Value::kTagImm | Value::kImmPkgCharSubtag |
+                           static_cast<unsigned char>(sv[static_cast<std::size_t>(at)]))
+                        : Value::kImmPkgEmpty;
+                reinterpret_cast<Value *>(&args[1])->~Value();
+                args[1] = Value::kImmMonostate;
+                *out = packed;
+                return 1;
+            }
+            break;
+        }
+        case FastBuiltinId::surface_get_width:
+        case FastBuiltinId::surface_get_height: {
+            if (argc != 1) break;
+            const std::uint64_t raw0 = args[0];
+            const std::uint32_t hi0 = static_cast<std::uint32_t>(raw0 >> 32);
+            int raw_id;
+            if (hi0 == 0xFFF80001u)
+                raw_id = static_cast<int>(static_cast<std::int32_t>(raw0));
+            else if (hi0 < 0xFFF80000u)
+                raw_id = static_cast<int>(regml::bit_cast<double>(raw0));
+            else
+                break;
+            const int id = (raw_id == 0 && e.impl->app_surface_id != 0) ? e.impl->app_surface_id : raw_id;
+            const bool want_w = (fid == FastBuiltinId::surface_get_width);
+            std::int32_t dim;
+            if (id == 0) {
+                dim = want_w ? e.impl->canvas.logical_width() : e.impl->canvas.logical_height();
+            } else if (id == e.impl->cached_surface_id) {
+                dim = want_w ? e.impl->cached_surface_w : e.impl->cached_surface_h;
+            } else {
+                dim = dsi_aot_surface_dim_miss(e.impl, id, want_w);
+            }
+            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(dim);
+            return 1;
+        }
+        case FastBuiltinId::draw_set_font:
+            if (argc == 1 && static_cast<std::uint32_t>(args[0] >> 32) == 0xFFF80001u) {
+                e.impl->draw_font = static_cast<int>(static_cast<std::int32_t>(args[0]));
+                *out = Value::kImmMonostate;
+                return 1;
+            }
+            break;
+        case FastBuiltinId::draw_set_color:
+            if (argc == 1 && static_cast<std::uint32_t>(args[0] >> 32) == 0xFFF80001u) {
+                const unsigned c = static_cast<unsigned>(static_cast<std::int32_t>(args[0])) & 0xFFFFFFu;
+                if (e.impl->draw_color != c) {
+                    e.impl->draw_color = c;
+                    (e.impl->surface_target == 0 ? e.impl->canvas : e.impl->fast_builtin_canvas()).color(c);
+                }
+                *out = Value::kImmMonostate;
+                return 1;
+            }
+            break;
+        case FastBuiltinId::draw_set_alpha:
+            if (argc == 1) {
+                const std::uint64_t raw0 = args[0];
+                const std::uint32_t hi0 = static_cast<std::uint32_t>(raw0 >> 32);
+                if (hi0 <= 0xFFF80001u) {
+                    const double next_alpha = (hi0 == 0xFFF80001u)
+                                                  ? static_cast<double>(static_cast<std::int32_t>(raw0))
+                                                  : regml::bit_cast<double>(raw0);
+                    if (e.impl->draw_alpha != next_alpha) {
+                        e.impl->draw_alpha = next_alpha;
+                        (e.impl->surface_target == 0 ? e.impl->canvas : e.impl->fast_builtin_canvas()).alpha(next_alpha);
+                    }
+                    *out = Value::kImmMonostate;
+                    return 1;
+                }
+            }
+            break;
+        case FastBuiltinId::ord: {
+            if (argc != 1) break;
+            const std::uint64_t raw0 = args[0];
+            const std::uint32_t hi0 = static_cast<std::uint32_t>(raw0 >> 32);
+            if (hi0 == 0xFFF80003u || hi0 == 0xFFF80004u) {
+                const std::int32_t ch = (hi0 == 0xFFF80004u) ? static_cast<std::int32_t>(raw0 & 0xFFu) : 0;
+                *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(ch);
+                return 1;
+            }
+            const std::uint32_t tag0 = hi0 & 0xFFFF0000u;
+            if (tag0 == 0xFFF90000u || tag0 == 0xFFFA0000u) {
+                const auto sv =
+                    (tag0 == 0xFFF90000u)
+                        ? reinterpret_cast<const Value *>(&args[0])->as_heap_string()
+                        : reinterpret_cast<const PkgStringBox *>(
+                              static_cast<std::uintptr_t>(raw0 & Value::kPayloadMask))->value;
+                const std::int32_t ch = sv.empty() ? 0 : static_cast<std::int32_t>(static_cast<unsigned char>(sv[0]));
+                reinterpret_cast<Value *>(&args[0])->~Value();
+                args[0] = Value::kImmMonostate;
+                *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(ch);
+                return 1;
+            }
+            break;
+        }
+        case FastBuiltinId::string_length: {
+            if (argc != 1) break;
+            const std::uint64_t raw0 = args[0];
+            const std::uint32_t hi0 = static_cast<std::uint32_t>(raw0 >> 32);
+            if (hi0 == 0xFFF80003u || hi0 == 0xFFF80004u) {
+                const std::int32_t len = (hi0 == 0xFFF80004u) ? 1 : 0;
+                *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(len);
+                return 1;
+            }
+            const std::uint32_t tag0 = hi0 & 0xFFFF0000u;
+            if (tag0 == 0xFFF90000u || tag0 == 0xFFFA0000u) {
+                const auto sv =
+                    (tag0 == 0xFFF90000u)
+                        ? reinterpret_cast<const Value *>(&args[0])->as_heap_string()
+                        : reinterpret_cast<const PkgStringBox *>(
+                              static_cast<std::uintptr_t>(raw0 & Value::kPayloadMask))->value;
+                const std::int32_t len = static_cast<std::int32_t>(sv.size());
+                reinterpret_cast<Value *>(&args[0])->~Value();
+                args[0] = Value::kImmMonostate;
+                *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(len);
+                return 1;
+            }
+            break;
+        }
+        case FastBuiltinId::floor:
+        case FastBuiltinId::round:
+        case FastBuiltinId::real: {
+            if (argc != 1) break;
+            const std::uint64_t raw0 = args[0];
+            const std::uint32_t hi0 = static_cast<std::uint32_t>(raw0 >> 32);
+            if (hi0 == 0xFFF80001u) {
+                *out = raw0;
+                return 1;
+            }
+            if (hi0 < 0xFFF80000u && fid != FastBuiltinId::real) {
+                const double d0 = regml::bit_cast<double>(raw0);
+                const double dv = (fid == FastBuiltinId::floor) ? std::floor(d0) : std::rint(d0);
+                new (out) Value(narrow_real_to_value(dv));
+                return 1;
+            }
+            break;
+        }
+        case FastBuiltinId::random: {
+            if (argc != 1) break;
+            const std::uint64_t raw0 = args[0];
+            const std::uint32_t hi0 = static_cast<std::uint32_t>(raw0 >> 32);
+            if (hi0 <= 0xFFF80001u) {
+                if (raw0 == (std::uint64_t{0xFFF80001u} << 32)) {
+                    *out = raw0;
+                    return 1;
+                }
+                const double max_v = (hi0 == 0xFFF80001u)
+                                         ? static_cast<double>(static_cast<std::int32_t>(raw0))
+                                         : regml::bit_cast<double>(raw0);
+                if (max_v == 0.0) {
+                    *out = std::uint64_t{0xFFF80001u} << 32;
+                    return 1;
+                }
+                const double u = static_cast<double>(e.impl->random()) * 0x1p-32;
+                *out = regml::bit_cast<std::uint64_t>(max_v * u);
+                return 1;
+            }
+            break;
+        }
+        case FastBuiltinId::abs:
+            if (argc == 1 && static_cast<std::uint32_t>(args[0] >> 32) == 0xFFF80001u) {
+                const std::int32_t iv = static_cast<std::int32_t>(args[0]);
+                if (iv == INT32_MIN) break;
+                const std::int32_t av = (iv < 0) ? -iv : iv;
+                *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(av);
+                return 1;
+            }
+            break;
+        case FastBuiltinId::draw_text:
+            if (argc == 3 && dsi_aot_draw_text_fast(e.impl, args, 3)) {
+                *out = Value::kImmMonostate;
+                return 1;
+            }
+            break;
+        case FastBuiltinId::draw_text_transformed:
+            if (argc == 6 && dsi_aot_draw_text_fast(e.impl, args, 6)) {
+                *out = Value::kImmMonostate;
+                return 1;
+            }
+            break;
+        case FastBuiltinId::none:
+            break;
+        }
+        return dsi_aot_call_fn_slow(ctx, insn_idx, args, argc, out);
+    }
+
+    [[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+    static int dsi_aot_get_var_ext(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                   std::uint64_t *base, std::uint32_t addr_argc,
+                                   std::uint64_t *out) noexcept {
+        try {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            const auto &ins = e.program->instructions[insn_idx];
+            const auto sym = ins.symbol_id;
+            if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
+                return 0;
+            if (addr_argc != 1 && addr_argc != 2)
+                return 0;
+            const std::uint64_t raw_sc = base[0];
+            const std::uint32_t hi_sc = static_cast<std::uint32_t>(raw_sc >> 32);
+            const int sc = (hi_sc == 0xFFF80001u)
+                               ? static_cast<std::int32_t>(raw_sc)
+                               : scope_number(*reinterpret_cast<const Value *>(&base[0]));
+            int arr_i = 0;
+            if (addr_argc == 2) {
+                const std::uint64_t raw_idx = base[1];
+                const std::uint32_t hi_idx = static_cast<std::uint32_t>(raw_idx >> 32);
+                arr_i = (hi_idx == 0xFFF80001u)
+                            ? static_cast<std::int32_t>(raw_idx)
+                            : number(*reinterpret_cast<const Value *>(&base[1]));
+                if (hi_idx >= 0xFFF90000u) {
+                    reinterpret_cast<Value *>(&base[1])->~Value();
+                    new (&base[1]) Value();
+                }
+            }
+            if (hi_sc >= 0xFFF90000u) {
+                reinterpret_cast<Value *>(&base[0])->~Value();
+                new (&base[0]) Value();
+            }
+            if (sc == -9)
+                return 0;
+            const auto &name = e.impl->linked.variables[sym].name;
+            VariableStore *store = &e.impl->engine;
+            Instance *inst = nullptr;
+            bool ext_cache_ok = true;
+            if (sc == -7) store = &e.scratch->locals;
+            else if (sc == -5) store = &e.impl->globals;
+            else if (sc == -2) {
+                if (!e.other_cur) { dsi_emit_missing_target(name, out); return 1; }
+                inst = e.other_cur.get();
+                store = &inst->vars;
+            } else if (sc == -1 || sc == -6) {
+                if (e.self_cur) { inst = e.self_cur.get(); store = &inst->vars; }
+                else { dsi_emit_missing_target(name, out); return 1; }
+            } else if (sc == -4) {
+                dsi_emit_missing_target(name, out);
+                return 1;
+            } else if (sc >= 0 || sc == -3) {
+                ext_cache_ok = false;
+                e.impl->visit_target_candidates(sc, [&](const InstancePtr &t) {
+                    if (t->alive && !t->deactivated) {
+                        inst = t.get();
+                        return true;
+                    }
+                    return false;
+                });
+                if (!inst) {
+                    dsi_emit_missing_target(name, out);
+                    return 1;
+                }
+                store = &inst->vars;
+            }
+            auto emit_val = [out](const Value &v) noexcept {
+                const std::uint64_t raw = *reinterpret_cast<const std::uint64_t *>(&v);
+                if (static_cast<std::uint32_t>(raw >> 32) < 0xFFF90000u)
+                    *out = raw;
+                else
+                    new (out) Value(v);
+            };
+            if (addr_argc == 1 && inst) {
+                if (dsi_try_sprite_prop(e.impl, inst, name, out))
+                    return 1;
+                if (sym < e.impl->var_meta_.size()) {
+                    const auto bf = e.impl->var_meta_[sym].builtin_field;
+                    if (bf != BuiltinField::none) {
+                        emit_val(*inst->builtin_by_id(bf));
+                        return 1;
+                    }
+                }
+            }
+            if (addr_argc == 2) {
+                if (name == "alarm") {
+                    if (inst && arr_i >= 0 && arr_i < 12) {
+                        emit_val(inst->v_alarm[arr_i]);
+                        return 1;
+                    }
+                    *out = Value::kNanBoxPrefix | Value::kTagImm | Value::kImmInt32Subtag;
+                    return 1;
+                }
+                if (name.starts_with("view_") && arr_i >= 0 && arr_i < 8 && name.size() < 44) {
+                    const std::uint32_t eng_gen = e.impl->engine.generation();
+                    auto &fc = e.scratch->flat_cache
+                        [((sym * 2654435761U) ^ (static_cast<std::uint32_t>(arr_i) * 40503U)) &
+                         VmScratch::kFlatCacheMask];
+                    if (fc.value && fc.symbol == sym && fc.index == arr_i && fc.engine_size == eng_gen) {
+                        emit_val(*fc.value);
+                        return 1;
+                    }
+                    char key_buf[48];
+                    std::memcpy(key_buf, name.data(), name.size());
+                    key_buf[name.size()] = '[';
+                    key_buf[name.size() + 1] = static_cast<char>('0' + arr_i);
+                    key_buf[name.size() + 2] = ']';
+                    const auto vit = e.impl->engine.find(std::string_view(key_buf, name.size() + 3));
+                    if (vit != e.impl->engine.end()) {
+                        fc = {&vit->second, sym, arr_i, eng_gen};
+                        emit_val(vit->second);
+                        return 1;
+                    }
+                }
+            }
+            Value *slot = nullptr;
+            if (store != &e.scratch->locals) {
+                auto &vc = e.scratch->variable_cache[sym & VmScratch::kVarCacheMask];
+                const std::uint32_t eng_gen = e.impl->engine.generation();
+                const std::uint32_t st_gen = store->generation();
+                if (vc.store == store && vc.symbol == sym &&
+                    vc.generation == e.scratch->variable_cache_generation &&
+                    vc.engine_size == eng_gen &&
+                    vc.store_generation == st_gen) {
+                    slot = vc.value;
+                } else {
+                    const auto it = store->find(name);
+                    if (it != store->end()) {
+                        slot = &it->second;
+                        if (ext_cache_ok)
+                            vc = {store, slot, sym, e.scratch->variable_cache_generation, eng_gen, st_gen};
+                    }
+                }
+            } else {
+                const auto it = store->find(name);
+                if (it != store->end())
+                    slot = &it->second;
+            }
+            if (addr_argc == 2) {
+                if (slot && slot->is_array() && arr_i >= 0) {
+                    if (ArrayValue *arr = slot->raw_array()) {
+                        if (const auto *found_el = arr->elements.find(arr_i)) {
+                            emit_val(*found_el);
+                            return 1;
+                        }
+                    }
+                }
+                *out = Value::kNanBoxPrefix | Value::kTagImm | Value::kImmInt32Subtag;
+                return 1;
+            }
+            if (!slot) {
+                *out = Value::kNanBoxPrefix | Value::kTagImm | Value::kImmInt32Subtag;
+                return 1;
+            }
+            emit_val(*slot);
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    [[gnu::section(".twl.text"), gnu::noinline, gnu::optimize("Os")]]
+    static int dsi_aot_set_var_ext(aot::AotCtx *ctx, std::uint32_t insn_idx,
+                                   std::uint64_t *base, std::uint32_t pop_count) noexcept {
+        try {
+            auto &e = *static_cast<DsiAotCallEnv *>(ctx->env);
+            const auto &ins = e.program->instructions[insn_idx];
+            const auto sym = ins.symbol_id;
+            if (sym == Instruction::no_symbol || sym >= e.impl->linked.variables.size())
+                return 0;
+            Value val, scope_v, idx_v;
+            const bool var_type = (ins.type1 == DataType::variable);
+            if (pop_count == 3) {
+                if (var_type) {
+                    val = *reinterpret_cast<const Value *>(&base[0]);
+                    scope_v = *reinterpret_cast<const Value *>(&base[1]);
+                    idx_v = *reinterpret_cast<const Value *>(&base[2]);
+                } else {
+                    scope_v = *reinterpret_cast<const Value *>(&base[0]);
+                    idx_v = *reinterpret_cast<const Value *>(&base[1]);
+                    val = *reinterpret_cast<const Value *>(&base[2]);
+                }
+            } else if (pop_count == 2) {
+                if (var_type) {
+                    val = *reinterpret_cast<const Value *>(&base[0]);
+                    scope_v = *reinterpret_cast<const Value *>(&base[1]);
+                } else {
+                    scope_v = *reinterpret_cast<const Value *>(&base[0]);
+                    val = *reinterpret_cast<const Value *>(&base[1]);
+                }
+            } else {
+                return 0;
+            }
+            for (std::uint32_t k = 0; k < pop_count; ++k) {
+                reinterpret_cast<Value *>(&base[k])->~Value();
+                new (&base[k]) Value();
+            }
+            const int sc = scope_number(scope_v);
+            if (sc == -9)
+                return 0;
+            const auto &sym_info = e.impl->linked.variables[sym];
+            const auto &name = sym_info.name;
+            if (pop_count == 3 && sc != -7 && name.starts_with("view_")) {
+                const int arr_i = number(idx_v);
+                if (arr_i >= 0 && arr_i < 8) {
+                    e.impl->engine[std::string(name) + "[" + std::to_string(arr_i) + "]"] = val;
+                    return 1;
+                }
+            }
+            const auto bf = (sym < e.impl->var_meta_.size())
+                                ? e.impl->var_meta_[sym].builtin_field
+                                : BuiltinField::none;
+            auto write_inst = [&](Instance *target) {
+                if (pop_count == 3) {
+                    const int arr_i = number(idx_v);
+                    if (name == "alarm") {
+                        if (arr_i >= 0 && arr_i < 12) {
+                            target->v_alarm[arr_i] = val;
+                            target->active_alarm_mask |= static_cast<std::uint16_t>(1u << arr_i);
+                        }
+                        return;
+                    }
+                    auto &slot = target->vars[name];
+                    if (!slot.is_array())
+                        slot = ArrayPtr(new ArrayValue);
+                    if (arr_i >= 0) {
+                        if (ArrayValue *arr = slot.raw_array())
+                            arr->elements[arr_i] = val;
+                    }
+                    return;
+                }
+                if (bf != BuiltinField::none) {
+                    *target->builtin_by_id(bf) = val;
+                    if (sym_info.write_side_effect) {
+                        if (name == "speed" || name == "direction") {
+                            double c = 1.0, sn = 0.0;
+                            fast_sincos_deg(value_number(target->v_direction), c, sn);
+                            const double spd = value_number(target->v_speed);
+                            target->v_hspeed = spd * c;
+                            target->v_vspeed = -spd * sn;
+                        } else if (name == "hspeed" || name == "vspeed") {
+                            const double h = value_number(target->v_hspeed);
+                            const double v = value_number(target->v_vspeed);
+                            update_polar_from_velocity(h, v, target->v_speed, target->v_direction);
+                        }
+                        e.impl->note_instance_geometry_write_inst(target, name);
+                    }
+                    return;
+                }
+                target->vars[name] = val;
+            };
+            if (sc >= 100000) {
+                e.impl->visit_target_candidates(sc, [&](const InstancePtr &target) {
+                    if (target->alive && !target->deactivated) {
+                        write_inst(target.get());
+                        return true;
+                    }
+                    return false;
+                });
+                return 1;
+            }
+            if (sc == -4)
+                return 1;
+            if (sc >= 0 || sc == -3) {
+                e.impl->visit_target_candidates(sc, [&](const InstancePtr &target) {
+                    if (target->alive && !target->deactivated)
+                        write_inst(target.get());
+                    return false;
+                });
+                return 1;
+            }
+            if (sc == -2) {
+                if (e.other_cur)
+                    write_inst(e.other_cur.get());
+                return 1;
+            }
+            if (sc == -1 || sc == -6) {
+                if (e.self_cur)
+                    write_inst(e.self_cur.get());
+                return 1;
+            }
+            VariableStore *store = (sc == -7) ? &e.scratch->locals
+                                 : (sc == -5) ? &e.impl->globals
+                                              : &e.impl->engine;
+            if (pop_count == 3) {
+                const int arr_i = number(idx_v);
+                if (store == &e.impl->engine && name.starts_with("view_") && arr_i >= 0 && arr_i < 8) {
+                    e.impl->engine[std::string(name) + "[" + std::to_string(arr_i) + "]"] = val;
+                    return 1;
+                }
+                auto &slot = (*store)[name];
+                if (!slot.is_array())
+                    slot = ArrayPtr(new ArrayValue);
+                if (arr_i >= 0) {
+                    if (ArrayValue *arr = slot.raw_array())
+                        arr->elements[arr_i] = val;
+                }
+            } else {
+                (*store)[name] = val;
+                if (store == &e.impl->engine && name == "room")
+                    e.impl->pending_room = number(val);
+            }
+            return 1;
+        } catch (...) {
+            return 0;
+        }
+    }
 #endif
-    void note_instance_geometry_write_inst(Instance *, std::string_view name) {
+    void note_instance_geometry_write_inst(Instance *inst, std::string_view name) {
         if (spatial_geometry_variable(name)) {
             note_collision_geometry_change();
-            spatial_grid_built = false;
+            if (spatial_grid_built) {
+                if (inst && inst->alive)
+                    update_spatial_instance(*inst);
+                else
+                    spatial_grid_built = false;
+            }
         } else if (name == "image_index") {
             note_collision_geometry_change();
         }
     }
-    void note_instance_geometry_write(const VariableStore *, std::string_view name) {
+    void note_instance_geometry_write(const VariableStore *store, std::string_view name) {
         if (spatial_geometry_variable(name)) {
             note_collision_geometry_change();
-            spatial_grid_built = false;
+            if (spatial_grid_built) {
+                if (store) {
+                    if (const auto it = instance_store_owners.find(store);
+                        it != instance_store_owners.end() && it->second && it->second->alive) {
+                        update_spatial_instance(*it->second);
+                        return;
+                    }
+                }
+                spatial_grid_built = false;
+            }
         } else if (name == "image_index") {
             note_collision_geometry_change();
         }
     }
     void note_collision_geometry_change() noexcept {
+        ++world_geometry_generation;
         if (collision_pass_active)
             ++collision_geometry_generation;
     }
@@ -5495,15 +6735,21 @@ struct GameSession::Impl {
         }
         wiiu_load_trace("room-payload.begin");
 #if REGML_DSI
-        if (depth == 0)
-            linked.release_programs();
-        else
-            linked.release_programs(std::span<const std::size_t>(active_program_stack.data(), depth));
-        evict_program_exec_meta();
-        shrink_vm_scratch(depth);
-        assets.evict_cpu_caches();
+        // stop fucking EVERY cache on room swap unless ram is rather tight?
+        if (static_cast<std::size_t>(mallinfo().fordblks) < 768u * 1024u) {
+            if (depth == 0)
+                linked.release_programs();
+            else
+                linked.release_programs(std::span<const std::size_t>(active_program_stack.data(), depth));
+            evict_program_exec_meta();
+            shrink_vm_scratch(depth);
+            assets.evict_cpu_caches();
+        }
 #endif
+        std::vector<InstancePtr>{}.swap(tick_instances);
+        dsi_er_step = 1;
         load_room_payload(rooms[static_cast<std::size_t>(id)]);
+        dsi_er_step = 2;
         wiiu_load_trace("room-payload.end");
         if (!load_chunks.empty())
             std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
@@ -5559,8 +6805,10 @@ struct GameSession::Impl {
             saved_rooms.erase(saved);
         } else {
             wiiu_load_trace("room-instances.begin");
+            dsi_er_step = 3;
             for (const auto &p : room.instances)
                 placed_instances.push_back(make(p));
+            dsi_er_step = 4;
             wiiu_load_trace("room-events.begin");
             for (std::size_t i = 0; i < placed_instances.size(); ++i) {
                 const auto &p = room.instances[i];
@@ -5613,6 +6861,14 @@ struct GameSession::Impl {
         for (auto &i : snapshot)
             event(i, 7, 4);
         wiiu_load_trace("enter.end");
+#if REGML_DSI
+        regml::dsi_perf_log_printf("ROOM id=%d name=%.*s inst=%zu tiles=%zu fr=%zu\n",
+                                   id, static_cast<int>(room.name.size()), room.name.data(),
+                                   instances.size(), room.tiles.size(),
+                                   static_cast<std::size_t>(mallinfo().fordblks));
+        regml::dsi_perf_log_flush();
+#endif
+        dsi_er_step = 0;
         std::cout << "Entered room " << id << ": " << room.name << " (" << instances.size() << " instances)"
                   << std::endl;
     }
@@ -5632,7 +6888,7 @@ struct GameSession::Impl {
             return vc.value;
         return nullptr;
     }
-    [[gnu::noinline, gnu::cold]] [[noreturn]] static void throw_event_budget_exhausted(std::uint32_t offset) {
+    [[gnu::noinline, gnu::cold, gnu::optimize("Os")]] [[noreturn]] static void throw_event_budget_exhausted(std::uint32_t offset) {
         throw Error(ErrorKind::vm, "event instruction budget exhausted", offset);
     }
     [[gnu::noinline]] static Value concat_strings_slow(std::string_view a, std::string_view b) {
@@ -6206,7 +7462,7 @@ struct GameSession::Impl {
                             continue;
                         }
                         if (vm.read_side_effect() || (vm.is_argument() && !argument_array_ok) ||
-                            vm.is_engine() || vm.special_read ||
+                            vm.special_read ||
                             !small_int(stack[sz - 1], index) || index < 0 ||
                             index >= 32000 * 32000 || !small_int(stack[sz - 2], scope) ||
                             scope == -9 || scope == -16)
@@ -6225,7 +7481,10 @@ struct GameSession::Impl {
                                 ++local_eb;
                                 continue;
                             }
+                            return bail();
                         }
+                        if (vm.is_engine())
+                            return bail();
                         Value *base = nullptr;
                         const auto array_local_slot =
                             instruction_index < exec_meta.local_slots.size()
@@ -6537,7 +7796,7 @@ struct GameSession::Impl {
                         ++local_eb;
                         break;
                     }
-                    if (vm.write_side_effect() || vm.is_engine())
+                    if (vm.write_side_effect())
                         return bail();
                     const auto sz = stack.size();
                     const bool value_below = (ins.type1 == DataType::variable);
@@ -6563,7 +7822,10 @@ struct GameSession::Impl {
                             ++local_eb;
                             break;
                         }
+                        return bail();
                     }
+                    if (vm.is_engine())
+                        return bail();
                     if (scope >= 0)
                         return bail();
                     Value *base = nullptr;
@@ -7270,7 +8532,7 @@ struct GameSession::Impl {
                     });
                 }
                 stack.pop_back();
-                stack_types.pop_back();
+                if (track_types) stack_types.pop_back();
                 if (environment.choices.empty()) {
                     environment.saved.reset();
                     environment.saved_other.reset();
@@ -7751,7 +9013,11 @@ struct GameSession::Impl {
 #endif
         if (program.byte_length == 0)
             return std::monostate{};
+#if REGML_DSI
+        auto &scratch = scratch_ref;
+#else
         auto &scratch = scratch_at(depth - 1);
+#endif
         auto &locals = scratch.locals;
         if (locals.bucket_count() < 16)
             locals.reserve(16);
@@ -7846,7 +9112,7 @@ struct GameSession::Impl {
             }
         }
         const auto variable_cache_generation = scratch.variable_cache_generation;
-        std::size_t pc = package.code().at(static_cast<std::size_t>(code)).entry_offset;
+        std::size_t pc = package.code()[static_cast<std::size_t>(code)].entry_offset;
         std::size_t instruction_index = 0;
         if (!streamed) {
             if (pc == 0 && !program.instructions.empty()) {
@@ -7964,7 +9230,7 @@ struct GameSession::Impl {
                         g_dsi_aot_state = 4;
                         static_assert(sizeof(Value) == sizeof(std::uint64_t));
                         using AotCallEnv = DsiAotCallEnv;
-                        AotCallEnv aot_env{this, &program, exec_meta, &scratch, self, other, code, scratch.environment_count};
+                        AotCallEnv aot_env{this, &program, exec_meta, &scratch, self, other, code, scratch.environment_count, nullptr};
                         static const aot::AotHostTable kHost = []() {
                             aot::AotHostTable t{};
                             t.abi_version = aot::kAbiVersion;
@@ -8092,336 +9358,9 @@ struct GameSession::Impl {
                             };
                             t.conv_val = &Impl::dsi_aot_conv_val_itcm;
                             t.cmp_val = &Impl::dsi_aot_cmp_val_itcm;
-                            t.call_fn = [](aot::AotCtx *ctx, std::uint32_t insn_idx,
-                                            std::uint64_t *args, std::uint32_t argc,
-                                            std::uint64_t *out) -> int {
-                                try {
-                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
-                                    const auto &ins = e.program->instructions[insn_idx];
-                                    if (ins.symbol_id == Instruction::no_symbol ||
-                                        ins.symbol_id >= e.impl->function_targets_.size())
-                                        return 0;
-                                    const auto &target = e.impl->function_targets_[ins.symbol_id];
-                                    auto release_arg = [](std::uint64_t *slot) noexcept {
-                                        if (static_cast<std::uint32_t>((*slot) >> 32) >= 0xFFF90000u) {
-                                            reinterpret_cast<Value *>(slot)->~Value();
-                                            new (slot) Value();
-                                        }
-                                    };
-                                    // Fast paths operate directly on args[] without touching e.scratch->arguments.
-                                    if (argc == 1 && target.builtin) {
-                                        const Value &a0 = *reinterpret_cast<const Value *>(&args[0]);
-                                        if (target.builtin == &Impl::builtin_ord) {
-                                            const auto sv = value_string_view(a0);
-                                            const std::int32_t ch = sv.empty() ? 0 : static_cast<std::int32_t>(static_cast<unsigned char>(sv[0]));
-                                            release_arg(&args[0]);
-                                            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(ch);
-                                            return 1;
-                                        }
-                                        if (target.builtin == &Impl::builtin_string_length) {
-                                            const std::int32_t len = static_cast<std::int32_t>(value_string_view(a0).size());
-                                            release_arg(&args[0]);
-                                            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(len);
-                                            return 1;
-                                        }
-                                        if (target.builtin == &Impl::builtin_floor ||
-                                            target.builtin == &Impl::builtin_round ||
-                                            target.builtin == &Impl::builtin_h_real) {
-                                            const std::uint64_t raw0 = args[0];
-                                            if (static_cast<std::uint32_t>(raw0 >> 32) == 0xFFF80001u) {
-                                                *out = raw0;
-                                                return 1;
-                                            }
-                                            if (target.builtin == &Impl::builtin_floor) {
-                                                const double dv = std::floor(value_number(a0));
-                                                release_arg(&args[0]);
-                                                new (out) Value(narrow_real_to_value(dv));
-                                                return 1;
-                                            }
-                                            if (target.builtin == &Impl::builtin_round) {
-                                                const double dv = std::rint(value_number(a0));
-                                                release_arg(&args[0]);
-                                                new (out) Value(narrow_real_to_value(dv));
-                                                return 1;
-                                            }
-                                        }
-                                        if (target.builtin == &Impl::builtin_fast_random) {
-                                            const std::uint64_t raw0 = args[0];
-                                            if (raw0 == (std::uint64_t{0xFFF80001u} << 32)) {
-                                                *out = raw0;
-                                                return 1;
-                                            }
-                                            const double max_v = value_number(a0);
-                                            release_arg(&args[0]);
-                                            if (max_v == 0.0) {
-                                                *out = std::uint64_t{0xFFF80001u} << 32;
-                                                return 1;
-                                            }
-                                            const double u = static_cast<double>(e.impl->random()) * 0x1p-32;
-                                            *out = regml::bit_cast<std::uint64_t>(max_v * u);
-                                            return 1;
-                                        }
-                                        if (target.builtin == &Impl::builtin_fast_abs &&
-                                            static_cast<std::uint32_t>(args[0] >> 32) == 0xFFF80001u) {
-                                            const std::int32_t iv = static_cast<std::int32_t>(args[0]);
-                                            const std::int32_t av = (iv < 0 && iv != INT32_MIN) ? -iv : iv;
-                                            *out = (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(av);
-                                            return 1;
-                                        }
-                                    } else if (argc == 2 && target.builtin == &Impl::builtin_string_char_at) {
-                                        // GML pushes arguments in reverse order: args[1] = str, args[0] = 1-based pos.
-                                        const Value &sval = *reinterpret_cast<const Value *>(&args[1]);
-                                        const Value &ival = *reinterpret_cast<const Value *>(&args[0]);
-                                        const auto sv = value_string_view(sval);
-                                        const std::int32_t raw_idx = static_cast<std::uint32_t>(args[0] >> 32) == 0xFFF80001u
-                                                                         ? static_cast<std::int32_t>(args[0])
-                                                                         : static_cast<std::int32_t>(value_number(ival));
-                                        const int at = raw_idx > 1 ? raw_idx - 1 : 0;
-                                        const std::uint64_t packed =
-                                            (at >= 0 && static_cast<std::size_t>(at) < sv.size())
-                                                ? (Value::kNanBoxPrefix | Value::kTagImm | Value::kImmPkgCharSubtag |
-                                                   static_cast<unsigned char>(sv[static_cast<std::size_t>(at)]))
-                                                : Value::kImmPkgEmpty;
-                                        release_arg(&args[1]);
-                                        release_arg(&args[0]);
-                                        *out = packed;
-                                        return 1;
-                                    }
-                                    auto &call_args = e.scratch->arguments;
-                                    const std::size_t saved_argc = call_args.size();
-                                    // GML pushes arguments in reverse order (top of stack is arg0).
-                                    for (std::uint32_t i = 0; i < argc; ++i)
-                                        call_args.emplace_back(*reinterpret_cast<const Value *>(&args[argc - 1 - i]));
-                                    for (std::uint32_t i = 0; i < argc; ++i)
-                                        release_arg(&args[i]);
-                                    std::span<const Value> arg_span(call_args.data() + saved_argc, argc);
-                                    Value res;
-                                    if (target.script_code >= 0) {
-                                        res = e.impl->execute(target.script_code, e.self_cur,
-                                                              arg_span, e.other_cur, {});
-                                    } else if (target.builtin) {
-                                        const auto &fn_name =
-                                            e.impl->linked.functions[ins.symbol_id].name;
-                                        res = (e.impl->*target.builtin)(
-                                            fn_name, arg_span, e.self_cur, e.other_cur, {});
-                                    } else {
-                                        const auto &fn_name =
-                                            e.impl->linked.functions[ins.symbol_id].name;
-                                        res = e.impl->call(
-                                            fn_name, arg_span, e.self_cur, e.other_cur, {}, target.builtin_index);
-                                    }
-                                    call_args.resize(saved_argc);
-                                    new (out) Value(std::move(res));
-                                    return 1;
-                                } catch (...) {
-                                    return 0;
-                                }
-                            };
-                            t.get_var_ext = [](aot::AotCtx *ctx, std::uint32_t insn_idx,
-                                               std::uint64_t *base, std::uint32_t addr_argc,
-                                               std::uint64_t *out) -> int {
-                                try {
-                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
-                                    const auto &ins = e.program->instructions[insn_idx];
-                                    const auto sym = ins.symbol_id;
-                                    if (sym == Instruction::no_symbol ||
-                                        sym >= e.impl->linked.variables.size())
-                                        return 0;
-                                    // Copy & release address operands (top of stack is index for 0x0, scope for 0x80).
-                                    Value scope_v, idx_v;
-                                    if (addr_argc == 2) {
-                                        scope_v = *reinterpret_cast<const Value *>(&base[0]);
-                                        idx_v = *reinterpret_cast<const Value *>(&base[1]);
-                                    } else if (addr_argc == 1) {
-                                        scope_v = *reinterpret_cast<const Value *>(&base[0]);
-                                    } else {
-                                        return 0;
-                                    }
-                                    for (std::uint32_t k = 0; k < addr_argc; ++k) {
-                                        if (static_cast<std::uint32_t>(base[k] >> 32) >= 0xFFF90000u) {
-                                            reinterpret_cast<Value *>(&base[k])->~Value();
-                                            new (&base[k]) Value();
-                                        }
-                                    }
-                                    const int sc = scope_number(scope_v);
-                                    if (sc == -9)
-                                        return 0; // 2D array -> safe deopt to VM
-                                    const auto &name = e.impl->linked.variables[sym].name;
-                                    VariableStore *store = &e.impl->engine;
-                                    if (sc == -7) store = &e.scratch->locals;
-                                    else if (sc == -5) store = &e.impl->globals;
-                                    else if (sc == -2 && e.other_cur) store = &(e.other_cur)->vars;
-                                    else if ((sc == -1 || sc == -6) && e.self_cur) store = &(e.self_cur)->vars;
-                                    else if (sc >= 100000) {
-                                        if (auto target = [&]() -> InstancePtr { InstancePtr hit; e.impl->visit_target_candidates(sc, [&](const InstancePtr &t) { if (t->alive && !t->deactivated) { hit = t; return true; } return false; }); return hit; }())
-                                            store = &target->vars;
-                                        else {
-                                            new (out) Value(std::int32_t{0});
-                                            return 1;
-                                        }
-                                    } else if (sc >= 0) {
-                                        bool got = false;
-                                        e.impl->visit_target_candidates(sc, [&](const InstancePtr &target) {
-                                            if (target->alive && !target->deactivated) {
-                                                store = &target->vars;
-                                                got = true;
-                                                return true;
-                                            }
-                                            return false;
-                                        });
-                                        if (!got) {
-                                            new (out) Value(std::int32_t{0});
-                                            return 1;
-                                        }
-                                    }
-                                    if (addr_argc == 2) {
-                                        const int arr_i = number(idx_v);
-                                        if (name == "alarm") {
-                                            Instance *ai = (sc == -1 || sc == -6) ? e.self_cur.get()
-                                                         : (sc == -2) ? e.other_cur.get() : nullptr;
-                                            if (ai && arr_i >= 0 && arr_i < 12) {
-                                                new (out) Value(ai->v_alarm[arr_i]);
-                                                return 1;
-                                            }
-                                            new (out) Value(std::int32_t{0});
-                                            return 1;
-                                        }
-                                        if (name.starts_with("view_") && arr_i >= 0 && arr_i < 8) {
-                                            const std::string key = std::string(name) + "[" + std::to_string(arr_i) + "]";
-                                            const auto vit = e.impl->engine.find(key);
-                                            if (vit != e.impl->engine.end()) {
-                                                new (out) Value(vit->second);
-                                                return 1;
-                                            }
-                                        }
-                                        const auto it = store->find(name);
-                                        if (it != store->end() && it->second.is_array() && arr_i >= 0) {
-                                            if (const auto arr_p = value_get_if<ArrayPtr>(&it->second); arr_p && *arr_p) {
-                                                if (const auto *found_el = (*arr_p)->elements.find(arr_i)) {
-                                                    const std::uint64_t raw = *reinterpret_cast<const std::uint64_t *>(found_el);
-                                                    if (static_cast<std::uint32_t>(raw >> 32) < 0xFFF90000u)
-                                                        *out = raw;
-                                                    else
-                                                        new (out) Value(*found_el);
-                                                    return 1;
-                                                }
-                                            }
-                                        }
-                                        new (out) Value(std::int32_t{0});
-                                        return 1;
-                                    }
-                                    const auto it = store->find(name);
-                                    if (it == store->end()) {
-                                        new (out) Value(std::int32_t{0});
-                                        return 1;
-                                    }
-                                    new (out) Value(it->second);
-                                    return 1;
-                                } catch (...) {
-                                    return 0;
-                                }
-                            };
-                            t.set_var_ext = [](aot::AotCtx *ctx, std::uint32_t insn_idx,
-                                               std::uint64_t *base, std::uint32_t pop_count) -> int {
-                                try {
-                                    auto &e = *static_cast<AotCallEnv *>(ctx->env);
-                                    const auto &ins = e.program->instructions[insn_idx];
-                                    const auto sym = ins.symbol_id;
-                                    if (sym == Instruction::no_symbol ||
-                                        sym >= e.impl->linked.variables.size())
-                                        return 0;
-                                    Value val, scope_v, idx_v;
-                                    const bool var_type = (ins.type1 == DataType::variable);
-                                    if (pop_count == 3) {
-                                        if (var_type) {
-                                            val = *reinterpret_cast<const Value *>(&base[0]);
-                                            scope_v = *reinterpret_cast<const Value *>(&base[1]);
-                                            idx_v = *reinterpret_cast<const Value *>(&base[2]);
-                                        } else {
-                                            scope_v = *reinterpret_cast<const Value *>(&base[0]);
-                                            idx_v = *reinterpret_cast<const Value *>(&base[1]);
-                                            val = *reinterpret_cast<const Value *>(&base[2]);
-                                        }
-                                    } else if (pop_count == 2) {
-                                        if (var_type) {
-                                            val = *reinterpret_cast<const Value *>(&base[0]);
-                                            scope_v = *reinterpret_cast<const Value *>(&base[1]);
-                                        } else {
-                                            scope_v = *reinterpret_cast<const Value *>(&base[0]);
-                                            val = *reinterpret_cast<const Value *>(&base[1]);
-                                        }
-                                    } else {
-                                        return 0;
-                                    }
-                                    for (std::uint32_t k = 0; k < pop_count; ++k) {
-                                        reinterpret_cast<Value *>(&base[k])->~Value();
-                                        new (&base[k]) Value();
-                                    }
-                                    const int sc = scope_number(scope_v);
-                                    if (sc == -9)
-                                        return 0; // 2D array -> safe deopt to VM
-                                    const auto &name = e.impl->linked.variables[sym].name;
-                                    VariableStore *store = &e.impl->engine;
-                                    if (sc == -7) store = &e.scratch->locals;
-                                    else if (sc == -5) store = &e.impl->globals;
-                                    else if (sc == -2 && e.other_cur) store = &(e.other_cur)->vars;
-                                    else if ((sc == -1 || sc == -6) && e.self_cur) store = &(e.self_cur)->vars;
-                                    else if (sc >= 100000) {
-                                        if (auto target = [&]() -> InstancePtr { InstancePtr hit; e.impl->visit_target_candidates(sc, [&](const InstancePtr &t) { if (t->alive && !t->deactivated) { hit = t; return true; } return false; }); return hit; }())
-                                            store = &target->vars;
-                                        else
-                                            return 1;
-                                    } else if (sc >= 0) {
-                                        e.impl->visit_target_candidates(sc, [&](const InstancePtr &target) {
-                                            if (target->alive && !target->deactivated) {
-                                                if (pop_count == 3) {
-                                                    const int arr_i = number(idx_v);
-                                                    auto &slot = target->vars[name];
-                                                    if (!slot.is_array())
-                                                        slot = ArrayPtr(new ArrayValue);
-                                                    auto arr_p = value_get_if<ArrayPtr>(&slot); auto arr = arr_p ? *arr_p : ArrayPtr{};
-                                                    if (arr_i >= 0 && arr) {
-                                                        arr->elements[arr_i] = val;
-                                                    }
-                                                } else {
-                                                    target->vars[name] = val;
-                                                }
-                                            }
-                                            return false;
-                                        });
-                                        return 1;
-                                    }
-                                    if (pop_count == 3) {
-                                        const int arr_i = number(idx_v);
-                                        if (name == "alarm") {
-                                            Instance *ai = (sc == -1 || sc == -6) ? e.self_cur.get()
-                                                         : (sc == -2) ? e.other_cur.get() : nullptr;
-                                            if (ai && arr_i >= 0 && arr_i < 12) {
-                                                ai->v_alarm[arr_i] = val;
-                                                ai->active_alarm_mask |= (1u << arr_i);
-                                            }
-                                            return 1;
-                                        }
-                                        if (name.starts_with("view_") && arr_i >= 0 && arr_i < 8) {
-                                            const std::string key = std::string(name) + "[" + std::to_string(arr_i) + "]";
-                                            e.impl->engine[key] = val;
-                                            return 1;
-                                        }
-                                        auto &slot = (*store)[name];
-                                        if (!slot.is_array())
-                                            slot = ArrayPtr(new ArrayValue);
-                                        auto arr_p = value_get_if<ArrayPtr>(&slot); auto arr = arr_p ? *arr_p : ArrayPtr{};
-                                        if (arr_i >= 0 && arr) {
-                                            arr->elements[arr_i] = val;
-                                        }
-                                    } else {
-                                        (*store)[name] = val;
-                                    }
-                                    return 1;
-                                } catch (...) {
-                                    return 0;
-                                }
-                            };
+                            t.call_fn = &Impl::dsi_aot_call_fn_fast;
+                            t.get_var_ext = &Impl::dsi_aot_get_var_ext;
+                            t.set_var_ext = &Impl::dsi_aot_set_var_ext;
                             t.push_env = [](aot::AotCtx *ctx, std::uint64_t *scope_val,
                                             std::int32_t *out_skip) -> int {
                                 try {
@@ -8508,6 +9447,7 @@ struct GameSession::Impl {
                             };
                             return t;
                         }();
+                        aot_env.host = &kHost;
                         static_assert(sizeof(Instruction) == 24);
                         static_assert(offsetof(Instruction, symbol_id) == 16);
                         aot::AotCtx aot_ctx{};
@@ -8549,13 +9489,6 @@ struct GameSession::Impl {
                         other = aot_env.other_cur;
                         const std::uint32_t deopt_pc = aot_res >> 8;
                         const auto reason = static_cast<std::uint8_t>(aot_res & 0xFFu);
-                        const auto detail = dsi_aot.format_deopt_detail(
-                            *aot_entry, deopt_pc, reason);
-                        std::printf("[AOT] %.*s: %s -> VM\n",
-                                    static_cast<int>(package.code_name(static_cast<std::size_t>(code)).size()),
-                                    package.code_name(static_cast<std::size_t>(code)).data(),
-                                    detail.c_str());
-                        std::fflush(stdout);
                         if (aot_ctx.eval_sp > 0 &&
                             static_cast<std::size_t>(aot_ctx.eval_sp) <= aot::kMaxEvalStack) {
                             if (reason == aot::kDeoptHostError || reason == aot::kDeoptOom ||
@@ -9006,10 +9939,6 @@ struct GameSession::Impl {
                             } else if (cached_store_target) {
                                 destination_pointer = lookup_or_create_store_var(
                                     static_cast<std::uint32_t>(id), store, store_inst, true,
-                                    store_inst != nullptr);
-                            } else if (store == &locals) {
-#if REGML_WIIU
-                                if (code == 44 && pc == 24)
                                     wiiu_load_trace("local-store.insert.begin");
 #endif
                                 destination_pointer = &store->try_emplace(name).first->second;
@@ -9048,19 +9977,18 @@ struct GameSession::Impl {
                                           engine.generation(), store->generation()};
                             if (store == &engine && name == "room")
                                 pending_room = number(value);
-                            if (!struct_store && !static_store && store != &engine && store != &globals &&
-                                store != &locals) {
+                            if (target_inst) {
                                 if (name == "speed" || name == "direction") {
                                     double c = 1.0, s = 0.0;
-                                    fast_sincos_deg(value_number(store->at("direction")), c, s);
-                                    const double speed = value_number(store->at("speed"));
-                                    (*store)["hspeed"] = speed * c;
-                                    (*store)["vspeed"] = -speed * s;
+                                    fast_sincos_deg(value_number(target_inst->v_direction), c, s);
+                                    const double speed = value_number(target_inst->v_speed);
+                                    target_inst->v_hspeed = speed * c;
+                                    target_inst->v_vspeed = -speed * s;
                                 }
                                 if (name == "hspeed" || name == "vspeed") {
-                                    const double h = value_number(store->at("hspeed")),
-                                                 v = value_number(store->at("vspeed"));
-                                    update_polar_from_velocity(h, v, (*store)["speed"], (*store)["direction"]);
+                                    const double h = value_number(target_inst->v_hspeed),
+                                                 v = value_number(target_inst->v_vspeed);
+                                    update_polar_from_velocity(h, v, target_inst->v_speed, target_inst->v_direction);
                                 }
                             }
                             return value;
@@ -9870,7 +10798,21 @@ struct GameSession::Impl {
         }
         return std::monostate{};
     }
+    [[gnu::section(".twl.text"), gnu::noinline, gnu::optimize("Os")]]
     bool prepare_save_directory() const {
+#if REGML_DSI
+        if (dsi_raw_save_active())
+            return true;
+        struct stat st{};
+        const auto s = save_dir.string();
+        if (::stat(s.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+            return true;
+        const auto parent = save_dir.parent_path().string();
+        if (!parent.empty())
+            ::mkdir(parent.c_str(), 0777);
+        ::mkdir(s.c_str(), 0777);
+        return ::stat(s.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+#else
         std::error_code error;
         if (std::filesystem::is_directory(save_dir, error))
             return true;
@@ -9879,6 +10821,7 @@ struct GameSession::Impl {
         if (error)
             return false;
         return std::filesystem::is_directory(save_dir, error) && !error;
+#endif
     }
     InstancePtr instance_for_value(const Value &value, InstancePtr self, InstancePtr other) {
         // A struct can be the receiver of a method call, but it is never an
@@ -11027,6 +11970,15 @@ struct GameSession::Impl {
         }
         throw Error(ErrorKind::unsupported, "engine built-in pending: " + std::string(name));
     }
+    std::vector<std::uint32_t> extra_draw_indices_;
+    [[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+    void run_extra_draw_event(const std::vector<InstancePtr> &snap, int subtype) {
+        for (const std::uint32_t idx : extra_draw_indices_) {
+            const auto &i = snap[idx];
+            if (i->alive && !i->deactivated && i->frame_visible)
+                event(i, event_draw, subtype);
+        }
+    }
     void tick(const KeyboardState &input, const KeyboardState &edges) {
 #if REGML_DSI
         extern std::uint64_t g_dsi_lg_ticks, g_dsi_dr_ticks;
@@ -11055,33 +12007,42 @@ struct GameSession::Impl {
         const char *allocation_stage = "audio service";
         try {
             audio.service();
-            physical_held = input;
-            held = input;
-            pressed = edges;
-            for (std::size_t k = 0; k < 256; ++k) {
-                if (!physical_held[k])
-                    cleared_until_release[k] = false;
-                if (cleared_until_release[k]) {
-                    held[k] = false;
-                    pressed[k] = false;
-                    released[k] = false;
-                } else {
-                    pressed[k] = pressed[k] || (held[k] && !previous_held[k]);
-                    released[k] = !held[k] && previous_held[k];
+            const bool kb_unchanged = (input == previous_held) && (edges == KeyboardState{}) &&
+                                      (cleared_until_release == KeyboardState{});
+            if (kb_unchanged) {
+                physical_held = input;
+                held = input;
+                pressed = edges;
+                released.fill(false);
+            } else {
+                physical_held = input;
+                held = input;
+                pressed = edges;
+                for (std::size_t k = 0; k < 256; ++k) {
+                    if (!physical_held[k])
+                        cleared_until_release[k] = false;
+                    if (cleared_until_release[k]) {
+                        held[k] = false;
+                        pressed[k] = false;
+                        released[k] = false;
+                    } else {
+                        pressed[k] = pressed[k] || (held[k] && !previous_held[k]);
+                        released[k] = !held[k] && previous_held[k];
+                    }
                 }
-            }
-            previous_held = held;
-            std::int32_t active_key = 0;
-            for (std::size_t k = 2; k < 256; ++k) {
-                if (pressed[k]) {
-                    active_key = static_cast<std::int32_t>(k);
-                    engine["keyboard_lastkey"] = active_key;
-                    break;
+                previous_held = held;
+                std::int32_t active_key = 0;
+                for (std::size_t k = 2; k < 256; ++k) {
+                    if (pressed[k]) {
+                        active_key = static_cast<std::int32_t>(k);
+                        engine["keyboard_lastkey"] = active_key;
+                        break;
+                    }
+                    if (active_key == 0 && held[k])
+                        active_key = static_cast<std::int32_t>(k);
                 }
-                if (active_key == 0 && held[k])
-                    active_key = static_cast<std::int32_t>(k);
+                engine["keyboard_key"] = active_key;
             }
-            engine["keyboard_key"] = active_key;
             for (std::size_t k = 0; k < gamepad.buttons.size(); ++k) {
                 gamepad.pressed[k] = gamepad.pressed[k] || (gamepad.buttons[k] && !gamepad_previous[k]);
                 gamepad_released[k] = !gamepad.buttons[k] && gamepad_previous[k];
@@ -11095,34 +12056,111 @@ struct GameSession::Impl {
             allocation_stage = "audio recording events";
             service_audio_recorders();
             allocation_stage = "room entry";
-            for (int transitions = 0; pending_room >= 0 && transitions < 16; ++transitions)
-                enter(pending_room);
-            frame_instances.clear();
-            frame_instances.insert(frame_instances.end(), instances.begin(), instances.end());
-            struct SnapshotGuard {
-                std::vector<InstancePtr> &instances;
-                ~SnapshotGuard() { instances.clear(); }
-            } snapshot_guard{frame_instances};
+            if (pending_room >= 0) {
+                std::vector<InstancePtr>{}.swap(frame_instances);
+                std::vector<InstancePtr>{}.swap(collision_instances);
+                for (int transitions = 0; pending_room >= 0 && transitions < 16; ++transitions)
+                    enter(pending_room);
+            }
+            auto sync_inst_vec = [](std::vector<InstancePtr> &dst, const std::vector<InstancePtr> &src) {
+                bool same = (dst.size() == src.size());
+                if (same) {
+                    const std::size_t n = src.size();
+                    for (std::size_t idx = 0; idx < n; ++idx) {
+                        if (dst[idx].get() != src[idx].get()) {
+                            same = false;
+                            break;
+                        }
+                    }
+                }
+                if (!same)
+                    dst.assign(src.begin(), src.end());
+            };
+            sync_inst_vec(frame_instances, instances);
             const auto &snapshot = frame_instances;
             allocation_stage = "step and alarm events";
-            for (auto &i : snapshot) {
-                if (!i->alive || i->deactivated)
+            bool any_active_alarms = false;
+            bool any_step_events = false;
+            bool any_outside_room = false;
+            bool any_collision_listeners_in_snapshot = false;
+            bool any_end_step_events = false;
+            bool any_needs_motion_or_kb = false;
+            bool any_begin_step_ran = false;
+            bool any_alarm_ran = false;
+            bool any_step_ran = false;
+            static std::vector<std::uint32_t> s_alarm_idx, s_step_idx, s_end_step_idx;
+            s_alarm_idx.clear();
+            s_step_idx.clear();
+            s_end_step_idx.clear();
+            const auto step_obj_count = objects.size();
+            for (std::size_t si = 0; si < snapshot.size(); ++si) {
+                auto &i = snapshot[si];
+                if (!i->alive)
                     continue;
-                                event(i, 3, 1);
+                const bool valid_obj = i->object >= 0 && static_cast<std::size_t>(i->object) < step_obj_count;
+                if (i->deactivated) {
+                    if (valid_obj) {
+                        const auto &obj = objects[static_cast<std::size_t>(i->object)];
+                        any_outside_room |= obj.has_outside_room_event;
+                        any_collision_listeners_in_snapshot |= obj.has_collision_events;
+                    }
+                    continue;
+                }
+                if (valid_obj && objects[static_cast<std::size_t>(i->object)].step_owners[1] >= 0) {
+                    any_begin_step_ran = true;
+                    event(i, 3, 1);
+                }
                 if (i->alive) {
-                    i->v_xprevious = i->v_x;
-                    i->v_yprevious = i->v_y;
+                    if (i->v_xprevious.raw_bits() != i->v_x.raw_bits())
+                        i->v_xprevious = i->v_x;
+                    if (i->v_yprevious.raw_bits() != i->v_y.raw_bits())
+                        i->v_yprevious = i->v_y;
+                    if (!i->deactivated && i->active_alarm_mask != 0) {
+                        any_active_alarms = true;
+                        s_alarm_idx.push_back(static_cast<std::uint32_t>(si));
+                    }
+                    const bool alive_valid_obj =
+                        i->object >= 0 && static_cast<std::size_t>(i->object) < step_obj_count;
+                    if (alive_valid_obj) {
+                        const auto &obj = objects[static_cast<std::size_t>(i->object)];
+                        if (!i->deactivated) {
+                            if (obj.step_owners[0] >= 0) {
+                                any_step_events = true;
+                                s_step_idx.push_back(static_cast<std::uint32_t>(si));
+                            }
+                            if (obj.step_owners[2] >= 0) {
+                                any_end_step_events = true;
+                                s_end_step_idx.push_back(static_cast<std::uint32_t>(si));
+                            }
+                            if (obj.has_keyboard_events ||
+                                !(i->v_hspeed.is_int32() && i->v_hspeed.as_int32() == 0 &&
+                                  i->v_vspeed.is_int32() && i->v_vspeed.as_int32() == 0 &&
+                                  i->v_friction.is_int32() && i->v_friction.as_int32() == 0 &&
+                                  i->v_gravity.is_int32() && i->v_gravity.as_int32() == 0 &&
+                                  i->v_path_index.is_int32() && i->v_path_index.as_int32() < 0))
+                                any_needs_motion_or_kb = true;
+                        }
+                        any_outside_room |= obj.has_outside_room_event;
+                        any_collision_listeners_in_snapshot |= obj.has_collision_events;
+                    }
                 }
             }
-            for (auto &i : snapshot)
-                if (i->alive && !i->deactivated && i->active_alarm_mask != 0) {
-                                        for (int a = 0; a < 12; ++a) {
+            if (any_active_alarms || any_begin_step_ran) {
+                const bool use_alarm_idx = !any_begin_step_ran;
+                const std::size_t al_n = use_alarm_idx ? s_alarm_idx.size() : snapshot.size();
+                for (std::size_t ai = 0; ai < al_n; ++ai) {
+                    const auto &i = snapshot[use_alarm_idx ? static_cast<std::size_t>(s_alarm_idx[ai]) : ai];
+                    if (!i->alive || i->deactivated || i->active_alarm_mask == 0)
+                        continue;
+                    for (int a = 0; a < 12; ++a) {
                         auto &v = i->v_alarm[static_cast<std::size_t>(a)];
                         const auto timer = number(v);
                         if (timer > 0) {
                             v = std::int32_t{timer - 1};
-                            if (timer == 1)
+                            if (timer == 1) {
+                                any_alarm_ran = true;
                                 event(i, 2, a);
+                            }
                         }
                     }
                     std::uint16_t next_mask = 0;
@@ -11131,15 +12169,80 @@ struct GameSession::Impl {
                             next_mask |= static_cast<std::uint16_t>(1u << a);
                     i->active_alarm_mask = next_mask;
                 }
-            for (auto &i : snapshot) {
-                if (!i->alive || i->deactivated)
-                    continue;
-                event(i, 3, 0);
             }
+            if (any_step_events && !any_begin_step_ran && !any_alarm_ran) {
+                for (const std::uint32_t si : s_step_idx) {
+                    auto &i = snapshot[si];
+                    if (i->alive && !i->deactivated) {
+                        any_step_ran = true;
+                        event(i, 3, 0);
+                    }
+                }
+            } else if (any_step_events || any_begin_step_ran || any_alarm_ran) {
+                for (auto &i : snapshot) {
+                    if (!i->alive || i->deactivated)
+                        continue;
+                    if (i->object >= 0 && static_cast<std::size_t>(i->object) < objects.size() &&
+                        objects[static_cast<std::size_t>(i->object)].step_owners[0] >= 0) {
+                        any_step_ran = true;
+                        event(i, 3, 0);
+                    }
+                }
+            }
+            bool any_events_ran = any_begin_step_ran || any_alarm_ran || any_step_ran;
+            std::array<std::uint64_t, 4> held_mask{}, pressed_mask{};
+            bool any_key_active = false;
+            for (std::size_t k = 0; k < 256; ++k) {
+                if (held[k]) {
+                    held_mask[k >> 6] |= std::uint64_t{1} << (k & 63);
+                    any_key_active = true;
+                }
+                if (pressed[k]) {
+                    pressed_mask[k >> 6] |= std::uint64_t{1} << (k & 63);
+                    any_key_active = true;
+                }
+            }
+            auto dispatch_masked_keys = [&](const InstancePtr &inst, const Object &obj) {
+                for (std::size_t w = 0; w < 4; ++w) {
+                    std::uint64_t hm = held_mask[w] & obj.held_key_mask[w];
+                    std::uint64_t pm = pressed_mask[w] & obj.pressed_key_mask[w];
+                    while (hm | pm) {
+                        std::uint64_t both = hm | pm;
+                        const int bit = __builtin_ctzll(both);
+                        const std::uint64_t bmask = std::uint64_t{1} << bit;
+                        const int key = static_cast<int>((w << 6) | static_cast<std::size_t>(bit));
+                        if (hm & bmask) {
+                            any_events_ran = true;
+                            event(inst, 5, key);
+                            hm &= ~bmask;
+                        }
+                        if (pm & bmask) {
+                            any_events_ran = true;
+                            event(inst, 9, key);
+                            pm &= ~bmask;
+                        }
+                    }
+                }
+            };
+            if (any_events_ran || any_needs_motion_or_kb)
             for (auto &i : snapshot)
                 if (i->alive && !i->deactivated) {
-                                        auto &x_var = i->v_x;
+                    auto &x_var = i->v_x;
                     auto &y_var = i->v_y;
+                    const bool is_static_body =
+                        i->v_hspeed.is_int32() && i->v_hspeed.as_int32() == 0 &&
+                        i->v_vspeed.is_int32() && i->v_vspeed.as_int32() == 0 &&
+                        i->v_friction.is_int32() && i->v_friction.as_int32() == 0 &&
+                        i->v_gravity.is_int32() && i->v_gravity.as_int32() == 0 &&
+                        i->v_path_index.is_int32() && i->v_path_index.as_int32() < 0;
+                    if (is_static_body) {
+                        if (any_key_active) {
+                            const auto &kobj = objects[static_cast<std::size_t>(i->object)];
+                            if (kobj.has_keyboard_events)
+                                dispatch_masked_keys(i, kobj);
+                        }
+                        continue;
+                    }
                     const double spatial_x_before = value_number(x_var);
                     const double spatial_y_before = value_number(y_var);
                     double h = value_number(i->v_hspeed), v = value_number(i->v_vspeed);
@@ -11239,8 +12342,10 @@ struct GameSession::Impl {
                             y_var = value_number(i->var_at("path_ystart")) + point.y * scale;
                             h = 0;
                             v = 0;
-                            if (ended)
+                            if (ended) {
+                                any_events_ran = true;
                                 event(i, 7, 8);
+                            }
                         }
                     }
                     const double next_x = value_number(x_var) + h;
@@ -11249,40 +12354,44 @@ struct GameSession::Impl {
                         x_var = narrow_real_to_value(next_x);
                     if (v != 0)
                         y_var = narrow_real_to_value(next_y);
-                    if (next_x != spatial_x_before || next_y != spatial_y_before)
-                        spatial_grid_built = false;
-                    if (objects[static_cast<std::size_t>(i->object)].has_keyboard_events) {
-                        for (std::size_t k = 0; k < 256; ++k) {
-                            if (held[k])
-                                event(i, 5, static_cast<int>(k));
-                            if (pressed[k])
-                                event(i, 9, static_cast<int>(k));
-                        }
+                    if (next_x != spatial_x_before || next_y != spatial_y_before) {
+                        note_collision_geometry_change();
+                        update_spatial_instance(*i);
+                    }
+                    if (any_key_active) {
+                        const auto &kobj = objects[static_cast<std::size_t>(i->object)];
+                        if (kobj.has_keyboard_events)
+                            dispatch_masked_keys(i, kobj);
                     }
                 }
             // fire once after the whole sprite leaves the room
-            const double room_width = value_number(engine.at("room_width")),
-                         room_height = value_number(engine.at("room_height"));
-            allocation_stage = "outside-room checks";
-            for (const auto &i : snapshot)
-                if (i->alive) {
-                    const double ix = value_number(i->v_x), iy = value_number(i->v_y);
-                    const bool outside =
-                        number(i->v_sprite_index) < 0
-                            ? (ix < 0 || ix > room_width || iy < 0 || iy > room_height)
-                            : [&]() {
-                                  const auto b = bounds(*i, ix, iy, true);
-                                  return b.valid
-                                             ? (b.right <= 0 || b.left >= room_width || b.bottom <= 0 ||
-                                                b.top >= room_height)
-                                             : (b.left < 0 || b.left > room_width || b.top < 0 ||
-                                                b.top > room_height);
-                              }();
-                    const bool entered = outside && !i->outside_room;
-                    i->outside_room = outside;
-                    if (entered)
-                        event(i, 7, 0);
-                }
+            if (any_outside_room || any_events_ran) {
+                const double room_width = value_number(engine.at("room_width")),
+                             room_height = value_number(engine.at("room_height"));
+                allocation_stage = "outside-room checks";
+                for (const auto &i : snapshot)
+                    if (i->alive && i->object >= 0 && static_cast<std::size_t>(i->object) < objects.size() &&
+                        objects[static_cast<std::size_t>(i->object)].has_outside_room_event) {
+                        const double ix = value_number(i->v_x), iy = value_number(i->v_y);
+                        const bool outside =
+                            number(i->v_sprite_index) < 0
+                                ? (ix < 0 || ix > room_width || iy < 0 || iy > room_height)
+                                : [&]() {
+                                      const auto b = bounds(*i, ix, iy, true);
+                                      return b.valid
+                                                 ? (b.right <= 0 || b.left >= room_width || b.bottom <= 0 ||
+                                                    b.top >= room_height)
+                                                 : (b.left < 0 || b.left > room_width || b.top < 0 ||
+                                                    b.top > room_height);
+                                  }();
+                        const bool entered = outside && !i->outside_room;
+                        i->outside_room = outside;
+                        if (entered) {
+                            any_events_ran = true;
+                            event(i, 7, 0);
+                        }
+                    }
+            }
             // skip the geometry work when the pair has no collision handler
             allocation_stage = "collision checks";
             // Instances created during Begin Step / Step must be eligible for
@@ -11291,41 +12400,93 @@ struct GameSession::Impl {
             // GameMaker checks collisions after Step and movement. In particular,
             // one-step attack hitboxes created during Step can be destroyed by
             // their alarm on the following frame.
-            bool any_collision_listeners = false;
-            for (const auto &i : instances) {
-                if (i->alive && i->object >= 0 && static_cast<std::size_t>(i->object) < objects.size() &&
-                    objects[static_cast<std::size_t>(i->object)].has_collision_events) {
-                    any_collision_listeners = true;
-                    break;
+            bool any_collision_listeners = any_collision_listeners_in_snapshot;
+            if (any_events_ran || instances.size() != snapshot.size()) {
+                any_collision_listeners = false;
+                for (const auto &i : instances) {
+                    if (i->alive && i->object >= 0 && static_cast<std::size_t>(i->object) < objects.size() &&
+                        objects[static_cast<std::size_t>(i->object)].has_collision_events) {
+                        any_collision_listeners = true;
+                        break;
+                    }
                 }
             }
-            if (!any_collision_listeners)
+            if (!any_collision_listeners) {
                 collision_instances.clear();
-            else
-                collision_instances.assign(instances.begin(), instances.end());
-            if (tick_collision_routes.size() != objects.size()) {
-                tick_collision_routes.resize(objects.size());
-                tick_collision_route_stamps.assign(objects.size(), 0);
-                tick_collision_route_generation = 0;
+                collision_grid_dirty = true;
+                last_cg_cnt = 0;
+                last_cg_first = nullptr;
+            } else {
+                sync_inst_vec(collision_instances, instances);
+                if (tick_collision_routes.size() != objects.size()) {
+                    tick_collision_routes.resize(objects.size());
+                    tick_collision_route_stamps.assign(objects.size(), 0);
+                    tick_collision_route_generation = 0;
+                }
+                const void *cur_cg_first = collision_instances.empty() ? nullptr : collision_instances.front().get();
+                if (world_geometry_generation != last_cg_world_gen ||
+                    collision_instances.size() != last_cg_cnt ||
+                    current_room != last_cg_room ||
+                    cur_cg_first != last_cg_first) {
+                    collision_grid_dirty = true;
+                    last_cg_world_gen = world_geometry_generation;
+                    last_cg_cnt = collision_instances.size();
+                    last_cg_room = current_room;
+                    last_cg_first = cur_cg_first;
+                }
             }
-            collision_grid_dirty = true;
+            static std::vector<std::uint32_t> s_obj_inst_head;
+            static std::vector<std::uint32_t> s_obj_inst_next;
+            static std::vector<std::uint32_t> s_obj_inst_count;
+            static std::vector<std::uint32_t> s_obj_inst_touched;
+            static std::vector<std::uint32_t> s_direct_targets;
+            if (!collision_instances.empty() && !objects.empty()) {
+                if (s_obj_inst_head.size() != objects.size()) {
+                    s_obj_inst_head.assign(objects.size(), 0xFFFFFFFFu);
+                    s_obj_inst_count.assign(objects.size(), 0u);
+                    s_obj_inst_touched.clear();
+                } else {
+                    for (const std::uint32_t oid : s_obj_inst_touched) {
+                        s_obj_inst_head[oid] = 0xFFFFFFFFu;
+                        s_obj_inst_count[oid] = 0u;
+                    }
+                    s_obj_inst_touched.clear();
+                }
+                s_obj_inst_next.resize(collision_instances.size());
+                for (std::size_t ci = collision_instances.size(); ci-- > 0;) {
+                    const auto &inst = collision_instances[ci];
+                    if (inst->alive && inst->object >= 0 &&
+                        static_cast<std::size_t>(inst->object) < objects.size()) {
+                        const auto oid = static_cast<std::size_t>(inst->object);
+                        if (s_obj_inst_count[oid] == 0u)
+                            s_obj_inst_touched.push_back(static_cast<std::uint32_t>(oid));
+                        s_obj_inst_next[ci] = s_obj_inst_head[oid];
+                        s_obj_inst_head[oid] = static_cast<std::uint32_t>(ci);
+                        ++s_obj_inst_count[oid];
+                    }
+                }
+            }
             for (const auto &i : collision_instances) {
                 if (!i->alive || i->object < 0 || static_cast<std::size_t>(i->object) >= objects.size() ||
                     !objects[static_cast<std::size_t>(i->object)].has_collision_events)
                     continue;
-                if (collision_grid_dirty)
-                    rebuild_collision_grid();
-                if (collision_target_instance_count == 0)
-                    continue;
+                const bool use_spatial_for_col = (!gmrt_project && collision_instances.size() >= 48 &&
+                                                  collision_instances.size() == instances.size());
+                if (!use_spatial_for_col) {
+                    if (collision_grid_dirty)
+                        rebuild_collision_grid();
+                    if (collision_target_instance_count == 0)
+                        continue;
+                }
                 if (++tick_collision_route_generation == 0) {
                     std::fill(tick_collision_route_stamps.begin(), tick_collision_route_stamps.end(), 0);
                     ++tick_collision_route_generation;
                 }
-                                const auto route_generation = tick_collision_route_generation;
+                const auto route_generation = tick_collision_route_generation;
                 const auto process_pair = [&](std::size_t target_index,
                                               bool use_route_cache) -> std::pair<bool, bool> {
                     const auto &j = collision_instances[target_index];
-                    if (!j->alive || i == j || j->object < 0 ||
+                    if (!j->alive || j->deactivated || i == j || j->object < 0 ||
                         static_cast<std::size_t>(j->object) >= objects.size())
                         return {false, false};
 
@@ -11342,7 +12503,7 @@ struct GameSession::Impl {
                     }
                     if (route.source < 0)
                         return {false, false};
-                                        if (!collides(*i, value_number(i->v_x), value_number(i->v_y), *j))
+                    if (!collides(*i, value_number(i->v_x), value_number(i->v_y), *j))
                         return {false, false};
 
                     const double other_x = value_number(j->v_x);
@@ -11382,19 +12543,77 @@ struct GameSession::Impl {
                             target_repositioned = true;
                         }
                     }
-                    if (target_repositioned)
+                    if (target_repositioned) {
+                        ++world_geometry_generation;
                         update_spatial_instance(*j);
+                    }
                     if (geometry_changed)
                         collision_grid_dirty = true;
                     return {true, geometry_changed};
                 };
 
+                if (!collision_instances.empty() && !objects.empty()) {
+                    const auto &lobj = objects[static_cast<std::size_t>(i->object)];
+                    std::size_t target_total = 0;
+                    bool can_direct = true;
+                    s_direct_targets.clear();
+                    for (const auto &eo : lobj.event_owners) {
+                        if (eo.key.first != 4)
+                            continue;
+                        const int tid = eo.key.second;
+                        if (tid < 0 || static_cast<std::size_t>(tid) >= objects.size())
+                            continue;
+                        if (objects[static_cast<std::size_t>(tid)].has_children) {
+                            can_direct = false;
+                            break;
+                        }
+                        const auto cnt = s_obj_inst_count[static_cast<std::size_t>(tid)];
+                        if (cnt == 0)
+                            continue;
+                        target_total += cnt;
+                        if (target_total > 8) {
+                            can_direct = false;
+                            break;
+                        }
+                        std::uint32_t cur = s_obj_inst_head[static_cast<std::size_t>(tid)];
+                        while (cur != 0xFFFFFFFFu) {
+                            s_direct_targets.push_back(cur);
+                            cur = s_obj_inst_next[cur];
+                        }
+                    }
+                    if (can_direct) {
+                        if (target_total == 0)
+                            continue;
+                        for (const std::uint32_t ti : s_direct_targets) {
+                            const auto [fired, geom_changed] = process_pair(ti, true);
+                            if (geom_changed || !i->alive)
+                                break;
+                            (void)fired;
+                        }
+                        continue;
+                    }
+                }
                 const auto source_bounds = bounds(*i);
-                if (!collect_collision_candidates(source_bounds)) {
-                    for (std::size_t target_index = 0; target_index < collision_instances.size();
-                         ++target_index)
-                        process_pair(target_index, false);
-                    continue;
+                if (use_spatial_for_col) {
+                    if (!collect_spatial_candidates(source_bounds)) {
+                        for (std::size_t target_index = 0; target_index < collision_instances.size();
+                             ++target_index)
+                            process_pair(target_index, false);
+                        continue;
+                    }
+                    collision_query_indices.clear();
+                    for (Instance *cand : spatial_query_candidates) {
+                        if (cand && cand->spatial_order < collision_instances.size() &&
+                            collision_instances[cand->spatial_order].get() == cand)
+                            collision_query_indices.push_back(cand->spatial_order);
+                    }
+                } else {
+                    if (!collect_collision_candidates(source_bounds)) {
+                        for (std::size_t target_index = 0; target_index < collision_instances.size();
+                             ++target_index)
+                            process_pair(target_index, false);
+                        continue;
+                    }
                 }
 
                 for (const auto target_index : collision_query_indices) {
@@ -11412,10 +12631,20 @@ struct GameSession::Impl {
                 }
             }
             allocation_stage = "end-step events";
-            for (const auto &i : snapshot) {
-                if (!i->alive || i->deactivated)
-                    continue;
-                event(i, 3, 2);
+            if (any_end_step_events && !any_events_ran) {
+                for (const std::uint32_t si : s_end_step_idx) {
+                    const auto &i = snapshot[si];
+                    if (i->alive && !i->deactivated)
+                        event(i, 3, 2);
+                }
+            } else if (any_end_step_events || any_events_ran) {
+                for (const auto &i : snapshot) {
+                    if (!i->alive || i->deactivated)
+                        continue;
+                    if (i->object >= 0 && static_cast<std::size_t>(i->object) < objects.size() &&
+                        objects[static_cast<std::size_t>(i->object)].step_owners[2] >= 0)
+                        event(i, 3, 2);
+                }
             }
             allocation_stage = "particle updates";
             if (!particle_emitters.empty()) {
@@ -11536,26 +12765,51 @@ struct GameSession::Impl {
 #endif
             bind_gpu_target(canvas);
             canvas.clear(clear_color);
-            if (number(engine.at("view_enabled")) != 0 && number(engine.at("view_visible[0]")) != 0) {
-                const auto w = value_number(engine.at("view_wview[0]")),
-                           h = value_number(engine.at("view_hview[0]"));
+            static std::uint32_t s_dv_gen = 0xFFFFFFFFu;
+            static Value *s_dv_en = nullptr, *s_dv_vis = nullptr;
+            static Value *s_dv_x = nullptr, *s_dv_y = nullptr, *s_dv_w = nullptr, *s_dv_h = nullptr;
+            static Value *s_dv_xp = nullptr, *s_dv_yp = nullptr, *s_dv_wp = nullptr, *s_dv_hp = nullptr;
+            auto refresh_dv_cache = [&]() {
+                const std::uint32_t cur_eg = engine.generation();
+                if (s_dv_gen == cur_eg)
+                    return;
+                s_dv_gen = cur_eg;
+                auto ptr_of = [&](const char *k) -> Value * {
+                    const auto it = engine.find(k);
+                    return (it != engine.end()) ? &it->second : nullptr;
+                };
+                s_dv_en = ptr_of("view_enabled");
+                s_dv_vis = ptr_of("view_visible[0]");
+                s_dv_x = ptr_of("view_xview[0]");
+                s_dv_y = ptr_of("view_yview[0]");
+                s_dv_w = ptr_of("view_wview[0]");
+                s_dv_h = ptr_of("view_hview[0]");
+                s_dv_xp = ptr_of("view_xport[0]");
+                s_dv_yp = ptr_of("view_yport[0]");
+                s_dv_wp = ptr_of("view_wport[0]");
+                s_dv_hp = ptr_of("view_hport[0]");
+            };
+            refresh_dv_cache();
+            if (s_dv_en && number(*s_dv_en) != 0 && s_dv_vis && number(*s_dv_vis) != 0) {
+                const auto w = value_number(*s_dv_w),
+                           h = value_number(*s_dv_h);
                 if (w <= 0 || h <= 0)
                     throw Error(ErrorKind::vm, "invalid view dimensions");
-                const double port_x = value_number(engine.at("view_xport[0]"));
-                const double port_y = value_number(engine.at("view_yport[0]"));
-                const double port_width = value_number(engine.at("view_wport[0]"));
-                double port_height = value_number(engine.at("view_hport[0]"));
+                const double port_x = value_number(*s_dv_xp);
+                const double port_y = value_number(*s_dv_yp);
+                const double port_width = value_number(*s_dv_wp);
+                double port_height = value_number(*s_dv_hp);
                 const double screen_width = canvas.logical_width();
                 const double screen_height = canvas.logical_height();
                 if (port_x == 0 && port_y == 0 && std::fabs(port_width - screen_width) < 0.5 &&
                     port_height < screen_height && std::fabs(w / h - screen_width / screen_height) < 0.001) {
                     port_height = screen_height;
-                    engine["view_hport[0]"] = port_height;
+                    *s_dv_hp = port_height;
                 }
                 const double surface_scale_x = port_width > 0 ? canvas.logical_width() / port_width : 1.0;
                 const double surface_scale_y = port_height > 0 ? canvas.logical_height() / port_height : 1.0;
-                assets.view(value_number(engine.at("view_xview[0]")),
-                            value_number(engine.at("view_yview[0]")), port_width / w * surface_scale_x,
+                assets.view(value_number(*s_dv_x),
+                            value_number(*s_dv_y), port_width / w * surface_scale_x,
                             port_height / h * surface_scale_y, port_x * surface_scale_x,
                             port_y * surface_scale_y);
             } else {
@@ -11571,22 +12825,25 @@ struct GameSession::Impl {
                 last_draw_phases_ms[0] =
                     std::chrono::duration<double, std::milli>(draw_phase_start - draw_start).count();
             auto &room = rooms.at(static_cast<std::size_t>(current_room));
-            for (const auto &i : snapshot)
-                i->frame_visible =
-                    i->alive && !i->deactivated && number(i->v_visible) != 0;
+            extra_draw_indices_.clear();
+            for (std::size_t idx = 0; idx < snapshot.size(); ++idx) {
+                const auto &i = snapshot[idx];
+                const bool fv = i->alive && !i->deactivated && number(i->v_visible) != 0;
+                i->frame_visible = fv;
+                if (fv && i->object >= 0 && static_cast<std::size_t>(i->object) < objects.size() &&
+                    objects[static_cast<std::size_t>(i->object)].has_extra_draw_events)
+                    extra_draw_indices_.push_back(static_cast<std::uint32_t>(idx));
+            }
+            const bool any_extra_draw = !extra_draw_indices_.empty();
             allocation_stage = "pre-draw events";
-            for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && i->frame_visible)
-                    event(i, event_draw, event_draw_pre);
+            if (any_extra_draw) run_extra_draw_event(snapshot, event_draw_pre);
             if (app_surface_id != 0 && surfaces.contains(app_surface_id)) {
                 surface_target = app_surface_id;
                 bind_gpu_target(surfaces.at(app_surface_id));
                 surfaces.at(app_surface_id).clear(clear_color);
             }
             allocation_stage = "draw begin events";
-            for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && i->frame_visible)
-                    event(i, event_draw, event_draw_begin);
+            if (any_extra_draw) run_extra_draw_event(snapshot, event_draw_begin);
             for (auto &layer : room.layers) {
                 layer.x += layer.hspeed;
                 layer.y += layer.vspeed;
@@ -11605,21 +12862,19 @@ struct GameSession::Impl {
                 if (!b.foreground)
                     assets.draw_background(bg_canvas, b.id, b.x, b.y);
             double view_x = 0, view_y = 0, view_w = room.width, view_h = room.height;
-            const auto it_ve = engine.find("view_enabled");
-            const auto it_vv = engine.find("view_visible[0]");
-            if (it_ve != engine.end() && value_number(it_ve->second) != 0 &&
-                it_vv != engine.end() && value_number(it_vv->second) != 0) {
-                if (const auto it_xv = engine.find("view_xview[0]"); it_xv != engine.end()) view_x = value_number(it_xv->second);
-                if (const auto it_yv = engine.find("view_yview[0]"); it_yv != engine.end()) view_y = value_number(it_yv->second);
-                if (const auto it_wv = engine.find("view_wview[0]"); it_wv != engine.end()) view_w = value_number(it_wv->second);
-                if (const auto it_hv = engine.find("view_hview[0]"); it_hv != engine.end()) view_h = value_number(it_hv->second);
+            refresh_dv_cache();
+            if (s_dv_en && value_number(*s_dv_en) != 0 && s_dv_vis && value_number(*s_dv_vis) != 0) {
+                if (s_dv_x) view_x = value_number(*s_dv_x);
+                if (s_dv_y) view_y = value_number(*s_dv_y);
+                if (s_dv_w) view_w = value_number(*s_dv_w);
+                if (s_dv_h) view_h = value_number(*s_dv_h);
             }
             const bool view_active = (&bg_canvas == &canvas) && (surface_target == 0 || surface_target == app_surface_id) && view_w > 0 && view_h > 0;
             struct DrawLayerInfo {
                 float x = 0, y = 0;
                 bool visible = true;
             };
-            std::vector<DrawLayerInfo> draw_layers;
+            static std::vector<DrawLayerInfo> draw_layers;
             draw_layers.resize(room.layers.size());
             for (std::size_t li = 0; li < room.layers.size(); ++li) {
                 const auto &layer = room.layers[li];
@@ -11708,7 +12963,8 @@ struct GameSession::Impl {
                 if (layer.visible)
                     layer_visual_count += layer.sprites.size() + layer.backgrounds.size();
             layer_visuals.clear();
-            layer_visuals.reserve(layer_visual_count);
+            if (layer_visual_count > 0) {
+                layer_visuals.reserve(layer_visual_count);
             std::size_t layer_visual_order = 0;
             for (std::size_t layer_index = 0; layer_index < room.layers.size(); ++layer_index) {
                 const auto &layer = room.layers[layer_index];
@@ -11728,20 +12984,25 @@ struct GameSession::Impl {
                                              background.id, true});
                 }
             }
-            std::sort(layer_visuals.begin(), layer_visuals.end(), [](const auto &left, const auto &right) {
-                return left.depth != right.depth ? left.depth > right.depth : left.order < right.order;
-            });
-            particle_visuals.clear();
-            particle_visuals.reserve(particle_systems.size());
-            std::size_t particle_visual_order = 0;
-            for (const auto &[id, system] : particle_systems)
-                if (system.automatic_draw)
-                    particle_visuals.push_back(
-                        {static_cast<double>(system.depth), id, particle_visual_order++});
-            std::sort(
-                particle_visuals.begin(), particle_visuals.end(), [](const auto &left, const auto &right) {
+            if (layer_visuals.size() > 1)
+                std::sort(layer_visuals.begin(), layer_visuals.end(), [](const auto &left, const auto &right) {
                     return left.depth != right.depth ? left.depth > right.depth : left.order < right.order;
                 });
+            }
+            particle_visuals.clear();
+            if (!particle_systems.empty()) {
+                particle_visuals.reserve(particle_systems.size());
+                std::size_t particle_visual_order = 0;
+                for (const auto &[id, system] : particle_systems)
+                    if (system.automatic_draw)
+                        particle_visuals.push_back(
+                            {static_cast<double>(system.depth), id, particle_visual_order++});
+                if (particle_visuals.size() > 1)
+                    std::sort(
+                        particle_visuals.begin(), particle_visuals.end(), [](const auto &left, const auto &right) {
+                            return left.depth != right.depth ? left.depth > right.depth : left.order < right.order;
+                        });
+            }
             if (profile_tick_timing) {
                 const auto now = ProfileClock::now();
                 last_draw_phases_ms[2] =
@@ -11956,7 +13217,143 @@ struct GameSession::Impl {
                 ++last_draw_visual_kind_calls[1];
                 layer_visual_times.emplace_back(entry, elapsed);
             };
+#if REGML_DSI
+            struct DsiTileChunk {
+                std::int32_t min_x_q8 = 0, max_x_q8 = 0;
+                std::uint32_t begin = 0, count = 0;
+            };
+            struct DsiTileBand {
+                std::uint32_t tile_begin = 0, tile_end = 0;
+                std::uint32_t chunk_begin = 0, chunk_end = 0;
+            };
+            struct DsiTileBatchState {
+                int room_id = -1;
+                std::size_t tile_count = 0;
+                std::uint32_t layer_ver = 0;
+                std::uint32_t global_ver = 0;
+                std::uint32_t cache_gen = 0;
+                std::uint32_t evict_gen = 0;
+                bool valid = false;
+                std::vector<DsiStaticTileQuad> quads;
+                std::vector<DsiTileChunk> chunks;
+                std::vector<DsiTileBand> bands;
+            };
+            static DsiTileBatchState s_tile_batch;
+            std::int32_t dsi_vx_q8 = 0, dsi_vy_q8 = 0, dsi_px_q8 = 0, dsi_py_q8 = 0;
+            std::int32_t dsi_sx_q16 = 65536, dsi_sy_q16 = 65536;
+            bool dsi_unit_scale = true;
+            std::uint32_t dsi_cache_gen = 0, dsi_evict_gen = 0;
+            bool use_dsi_tile_batch = false;
+            const bool dsi_gpu_bg = bg_canvas.gpu_target();
+            if (dsi_gpu_bg) {
+                assets.get_dsi_view_params(bg_canvas, dsi_vx_q8, dsi_vy_q8, dsi_px_q8, dsi_py_q8,
+                                           dsi_sx_q16, dsi_sy_q16, dsi_unit_scale,
+                                           dsi_cache_gen, dsi_evict_gen);
+            }
+            if (dsi_gpu_bg && !room.tiles.empty() && hidden_tile_layers.empty() &&
+                room.layers.empty() && tile_layer_offsets.empty()) {
+                if (!s_tile_batch.valid ||
+                    s_tile_batch.room_id != number(engine.at("room")) ||
+                    s_tile_batch.tile_count != room.tiles.size() ||
+                    s_tile_batch.layer_ver != room.layer_layout_version ||
+                    s_tile_batch.global_ver != tile_layer_global_version ||
+                    s_tile_batch.cache_gen != dsi_cache_gen ||
+                    s_tile_batch.evict_gen != dsi_evict_gen) {
+                    s_tile_batch.room_id = number(engine.at("room"));
+                    s_tile_batch.tile_count = room.tiles.size();
+                    s_tile_batch.layer_ver = room.layer_layout_version;
+                    s_tile_batch.global_ver = tile_layer_global_version;
+                    s_tile_batch.cache_gen = dsi_cache_gen;
+                    s_tile_batch.evict_gen = dsi_evict_gen;
+                    s_tile_batch.quads.resize(room.tiles.size());
+                    bool all_ok = true;
+                    for (std::size_t ti = 0; ti < room.tiles.size(); ++ti) {
+                        const auto &t = room.tiles[ti];
+                        auto &q = s_tile_batch.quads[ti];
+                        if (!t.visible) {
+                            q = DsiStaticTileQuad{};
+                            continue;
+                        }
+                        if (t.sprite_tile || t.modern_tileset) {
+                            all_ok = false;
+                            break;
+                        }
+                        const int src_x = t.source_x;
+                        const int src_y = t.source_y;
+                        const float x0 = static_cast<float>(t.x);
+                        const float y0 = static_cast<float>(t.y);
+                        if (!assets.build_dsi_static_tile_quad(
+                                bg_canvas, t.dsi_cache, t.id, src_x, src_y,
+                                t.width, t.height, x0, y0, t.sx, t.sy,
+                                t.color, t.transform, q)) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    s_tile_batch.chunks.clear();
+                    s_tile_batch.bands.clear();
+                    if (all_ok && room.tiles.size() > 1) {
+                        std::size_t rs = 0;
+                        while (rs < room.tiles.size()) {
+                            std::size_t re = rs + 1;
+                            const double d = room.tiles[rs].depth;
+                            bool all_opaque = (s_tile_batch.quads[rs].alpha8 == 255u);
+                            while (re < room.tiles.size() && room.tiles[re].depth == d) {
+                                all_opaque &= (s_tile_batch.quads[re].alpha8 == 255u);
+                                ++re;
+                            }
+                            // do not reorder overlapping tiles. ruins10 doorway oh my goddddddddddddddd
+                            if (all_opaque && re - rs > 1 &&
+                                dsi_quads_safe_to_sort(s_tile_batch.quads.data() + rs, re - rs, true)) {
+                                auto chunk_of = [](const DsiStaticTileQuad &q) -> std::int32_t {
+                                    return (q.rx_q8 + (q.w_q8 >> 1)) >> 16;
+                                };
+                                std::sort(s_tile_batch.quads.begin() + static_cast<std::ptrdiff_t>(rs),
+                                          s_tile_batch.quads.begin() + static_cast<std::ptrdiff_t>(re),
+                                          [&](const DsiStaticTileQuad &a, const DsiStaticTileQuad &b) {
+                                              const auto ca = chunk_of(a), cb = chunk_of(b);
+                                              if (ca != cb) return ca < cb;
+                                              if (a.gl_id != b.gl_id) return a.gl_id < b.gl_id;
+                                              return a.tint < b.tint;
+                                          });
+                                const std::uint32_t c_begin = static_cast<std::uint32_t>(s_tile_batch.chunks.size());
+                                std::size_t cs = rs;
+                                while (cs < re) {
+                                    const auto cid = chunk_of(s_tile_batch.quads[cs]);
+                                    std::int32_t minx = 0x7FFFFFFF, maxx = -0x7FFFFFFF;
+                                    std::size_t ce = cs;
+                                    while (ce < re && chunk_of(s_tile_batch.quads[ce]) == cid) {
+                                        const auto &q = s_tile_batch.quads[ce];
+                                        if (q.gl_id > 0 && q.w_q8 != 0) {
+                                            const std::int32_t x2 = q.rx_q8 + q.w_q8;
+                                            const std::int32_t lx = q.w_q8 >= 0 ? q.rx_q8 : x2;
+                                            const std::int32_t rx = q.w_q8 >= 0 ? x2 : q.rx_q8;
+                                            if (lx < minx) minx = lx;
+                                            if (rx > maxx) maxx = rx;
+                                        }
+                                        ++ce;
+                                    }
+                                    s_tile_batch.chunks.push_back({minx, maxx, static_cast<std::uint32_t>(cs),
+                                                                   static_cast<std::uint32_t>(ce - cs)});
+                                    cs = ce;
+                                }
+                                s_tile_batch.bands.push_back({static_cast<std::uint32_t>(rs),
+                                                              static_cast<std::uint32_t>(re),
+                                                              c_begin,
+                                                              static_cast<std::uint32_t>(s_tile_batch.chunks.size())});
+                            }
+                            rs = re;
+                        }
+                    }
+                    s_tile_batch.valid = all_ok;
+                }
+                use_dsi_tile_batch = s_tile_batch.valid;
+            }
+#endif
             auto draw_world_before = [&](double depth) {
+                if (tile >= room.tiles.size() && layer_visual >= layer_visuals.size() &&
+                    particle_visual >= particle_visuals.size())
+                    return;
                 const auto visual_start =
                     profile_tick_timing ? ProfileClock::now() : ProfileClock::time_point{};
                 while ((tile < room.tiles.size() && room.tiles[tile].depth >= depth) ||
@@ -11967,8 +13364,73 @@ struct GameSession::Impl {
                         (layer_visual >= layer_visuals.size() ||
                          room.tiles[tile].depth >= layer_visuals[layer_visual].depth) &&
                         (particle_visual >= particle_visuals.size() ||
-                         room.tiles[tile].depth >= particle_visuals[particle_visual].depth))
-                        profile_visual_call(0, [&] { draw_tile(room.tiles[tile++]); });
+                         room.tiles[tile].depth >= particle_visuals[particle_visual].depth)) {
+#if REGML_DSI
+                        if (use_dsi_tile_batch) {
+                            const std::size_t t_start = tile;
+                            while (tile < room.tiles.size() && room.tiles[tile].depth >= depth &&
+                                   (layer_visual >= layer_visuals.size() ||
+                                    room.tiles[tile].depth >= layer_visuals[layer_visual].depth) &&
+                                   (particle_visual >= particle_visuals.size() ||
+                                    room.tiles[tile].depth >= particle_visuals[particle_visual].depth)) {
+                                ++tile;
+                            }
+                            profile_visual_call(0, [&] {
+                                if (dsi_unit_scale && !s_tile_batch.bands.empty()) {
+                                    const std::int32_t vw_q8 = bg_canvas.width() << 8;
+                                    const std::int32_t ox_q8 = dsi_px_q8 - dsi_vx_q8;
+                                    const std::int32_t vis_x0 = -ox_q8;
+                                    const std::int32_t vis_x1 = vw_q8 - ox_q8;
+                                    std::size_t cur = t_start;
+                                    const std::size_t end_t = tile;
+                                    for (const auto &band : s_tile_batch.bands) {
+                                        if (band.tile_end <= cur) continue;
+                                        if (band.tile_begin >= end_t) break;
+                                        if (band.tile_begin > cur) {
+                                            dsi_gpu_draw_static_tile_batch(
+                                                s_tile_batch.quads.data() + cur, band.tile_begin - cur,
+                                                dsi_vx_q8, dsi_vy_q8, dsi_px_q8, dsi_py_q8,
+                                                dsi_sx_q16, dsi_sy_q16, true);
+                                        }
+                                        if (band.tile_begin >= cur && band.tile_end <= end_t) {
+                                            for (std::uint32_t ci = band.chunk_begin; ci < band.chunk_end; ++ci) {
+                                                const auto &ch = s_tile_batch.chunks[ci];
+                                                if (ch.max_x_q8 <= vis_x0 || ch.min_x_q8 >= vis_x1)
+                                                    continue;
+                                                dsi_gpu_draw_static_tile_batch(
+                                                    s_tile_batch.quads.data() + ch.begin, ch.count,
+                                                    dsi_vx_q8, dsi_vy_q8, dsi_px_q8, dsi_py_q8,
+                                                    dsi_sx_q16, dsi_sy_q16, true);
+                                            }
+                                            cur = band.tile_end;
+                                        } else {
+                                            const std::size_t seg_end = std::min<std::size_t>(band.tile_end, end_t);
+                                            dsi_gpu_draw_static_tile_batch(
+                                                s_tile_batch.quads.data() + cur, seg_end - cur,
+                                                dsi_vx_q8, dsi_vy_q8, dsi_px_q8, dsi_py_q8,
+                                                dsi_sx_q16, dsi_sy_q16, true);
+                                            cur = seg_end;
+                                        }
+                                    }
+                                    if (cur < end_t) {
+                                        dsi_gpu_draw_static_tile_batch(
+                                            s_tile_batch.quads.data() + cur, end_t - cur,
+                                            dsi_vx_q8, dsi_vy_q8, dsi_px_q8, dsi_py_q8,
+                                            dsi_sx_q16, dsi_sy_q16, true);
+                                    }
+                                } else {
+                                    dsi_gpu_draw_static_tile_batch(
+                                        s_tile_batch.quads.data() + t_start, tile - t_start,
+                                        dsi_vx_q8, dsi_vy_q8, dsi_px_q8, dsi_py_q8,
+                                        dsi_sx_q16, dsi_sy_q16, dsi_unit_scale);
+                                }
+                            });
+                        } else
+#endif
+                        {
+                            profile_visual_call(0, [&] { draw_tile(room.tiles[tile++]); });
+                        }
+                    }
                     else if (layer_visual < layer_visuals.size() &&
                              layer_visuals[layer_visual].depth >= depth &&
                              (particle_visual >= particle_visuals.size() ||
@@ -11986,6 +13448,32 @@ struct GameSession::Impl {
                     depth_visual_ticks +=
                         static_cast<std::uint64_t>((ProfileClock::now() - visual_start).count());
             };
+#if REGML_DSI
+            static std::vector<DsiStaticTileQuad> s_inst_batch;
+            s_inst_batch.clear();
+            auto flush_inst_batch = [&]() {
+                if (!s_inst_batch.empty()) {
+                    if (s_inst_batch.size() > 1) {
+                        bool all_opaque = true;
+                        for (const auto &iq : s_inst_batch) {
+                            if (iq.alpha8 != 255u) { all_opaque = false; break; }
+                        }
+                        if (all_opaque && dsi_quads_safe_to_sort(s_inst_batch.data(), s_inst_batch.size(), false)) {
+                            std::sort(s_inst_batch.begin(), s_inst_batch.end(),
+                                      [](const DsiStaticTileQuad &a, const DsiStaticTileQuad &b) {
+                                          if (a.gl_id != b.gl_id) return a.gl_id < b.gl_id;
+                                          return a.tint < b.tint;
+                                      });
+                        }
+                    }
+                    dsi_gpu_draw_static_tile_batch(
+                        s_inst_batch.data(), s_inst_batch.size(),
+                        dsi_vx_q8, dsi_vy_q8, dsi_px_q8, dsi_py_q8,
+                        dsi_sx_q16, dsi_sy_q16, dsi_unit_scale);
+                    s_inst_batch.clear();
+                }
+            };
+#endif
             draw_object_times.clear();
             if (profile_tick_timing)
                 draw_object_times.reserve(draw_entries.size());
@@ -12005,37 +13493,171 @@ struct GameSession::Impl {
                         active_shader = draw_layer->shader;
                         configure_shader(bg_canvas);
                     }
-                    if (draw_layer)
+                    if (draw_layer) {
+#if REGML_DSI
+                        flush_inst_batch();
+#endif
                         run_layer_script(draw_layer->begin_script, i);
-                    draw_world_before(entry.depth);
+                    }
+                    if (tile < room.tiles.size() && room.tiles[tile].depth >= entry.depth ||
+                        layer_visual < layer_visuals.size() && layer_visuals[layer_visual].depth >= entry.depth ||
+                        particle_visual < particle_visuals.size() && particle_visuals[particle_visual].depth >= entry.depth) {
+#if REGML_DSI
+                        flush_inst_batch();
+#endif
+                        draw_world_before(entry.depth);
+                    }
                     const auto object_draw_start =
                         profile_tick_timing ? ProfileClock::now() : ProfileClock::time_point{};
                     int animated_sprite = -1;
                     double old_index = 0;
                     if (objects[static_cast<std::size_t>(i->object)].draw_owner >= 0) {
+#if REGML_DSI
+                        flush_inst_batch();
+#endif
                         allocation_stage = "instance draw event";
+#if REGML_DSI
+                        bool tc_replayed = false;
+                        bool tc_rec = false;
+                        std::uint64_t tc_key = 0;
+                        if (surface_target == 0 && !apply_layer_shader &&
+                            dsi_tc_compute_key(i.get(), draw_alpha, tc_key)) {
+                            if (dsi_text_cache_try_replay(i->id, tc_key, bg_canvas.width(), bg_canvas.height(), &assets)) {
+                                tc_replayed = true;
+                            } else {
+                                dsi_text_cache_begin_record(i->id, tc_key, bg_canvas.width(), bg_canvas.height());
+                                tc_rec = true;
+                            }
+                        }
+                        if (!tc_replayed) {
+                            event(i, event_draw, event_draw_normal);
+                            if (tc_rec) {
+                                std::uint64_t post_key = 0;
+                                const bool post_ok = dsi_tc_compute_key(i.get(), draw_alpha, post_key);
+                                dsi_text_cache_end_record(post_ok && i->alive, post_key);
+                            }
+                        }
+
+#else
                         event(i, event_draw, event_draw_normal);
+#endif
                         animated_sprite = number(i->v_sprite_index);
                         old_index = value_number(i->v_image_index);
                     } else {
                         animated_sprite = number(i->v_sprite_index);
-                        old_index = value_number(i->v_image_index);
+                        const bool idx_is_i32 = i->v_image_index.is_int32();
+                        old_index = idx_is_i32 ? 0.0 : value_number(i->v_image_index);
                         allocation_stage = "instance auto draw_sprite";
-                        if (animated_sprite >= 0)
+                        if (animated_sprite >= 0) {
+#if REGML_DSI
+                            constexpr std::uint64_t kOneDoubleBits = 0x3FF0000000000000ULL;
+                            const bool fast_int_xy = !draw_layer && i->v_x.is_int32() && i->v_y.is_int32();
+                            const bool fast_ang_zero =
+                                (i->v_image_angle.is_int32() && i->v_image_angle.as_int32() == 0) ||
+                                (i->v_image_angle.raw_bits() == 0ULL);
+                            const std::uint64_t sx_bits_fast =
+                                (i->v_image_xscale.is_int32() && i->v_image_xscale.as_int32() == 1)
+                                    ? kOneDoubleBits
+                                    : (i->v_image_xscale.is_int32() ? 0ULL : i->v_image_xscale.raw_bits());
+                            const std::uint64_t sy_bits_fast =
+                                (i->v_image_yscale.is_int32() && i->v_image_yscale.as_int32() == 1)
+                                    ? kOneDoubleBits
+                                    : (i->v_image_yscale.is_int32() ? 0ULL : i->v_image_yscale.raw_bits());
+                            const std::uint64_t alpha_bits_fast =
+                                (i->v_image_alpha.is_int32() && i->v_image_alpha.as_int32() == 1)
+                                    ? kOneDoubleBits
+                                    : (i->v_image_alpha.is_int32() ? 0ULL : i->v_image_alpha.raw_bits());
+                            const std::uint32_t fast_fidx =
+                                idx_is_i32 ? static_cast<std::uint32_t>(i->v_image_index.as_int32())
+                                           : (std::isfinite(old_index) && old_index >= 0.0 && old_index < 2147483648.0
+                                                  ? static_cast<std::uint32_t>(old_index)
+                                                  : 0xFFFFFFFFu);
+                            const bool fast_idx_ok =
+                                idx_is_i32 ? (i->v_image_index.as_int32() >= 0) : (fast_fidx != 0xFFFFFFFFu);
+                            auto &sc = i->dsi_sp_cache;
+                            const unsigned iblend = i->v_image_blend.is_int32()
+                                                        ? static_cast<unsigned>(i->v_image_blend.as_int32())
+                                                        : static_cast<unsigned>(uint32_number(i->v_image_blend));
+                            if (dsi_gpu_bg && fast_ang_zero && sc.valid &&
+                                sc.sprite_id == animated_sprite &&
+                                sc.cache_gen == dsi_cache_gen &&
+                                sc.evict_gen == dsi_evict_gen &&
+                                sc.color == iblend &&
+                                fast_idx_ok && sc.frame_idx == fast_fidx &&
+                                sx_bits_fast != 0ULL && sy_bits_fast != 0ULL && alpha_bits_fast != 0ULL &&
+                                sc.sx_bits == sx_bits_fast &&
+                                sc.sy_bits == sy_bits_fast &&
+                                sc.alpha_bits == alpha_bits_fast) {
+                                DsiStaticTileQuad q;
+                                q.gl_id = sc.gl_id;
+                                if (fast_int_xy) {
+                                    q.rx_q8 = (i->v_x.as_int32() << 8) + sc.dx_off_q8;
+                                    q.ry_q8 = (i->v_y.as_int32() << 8) + sc.dy_off_q8;
+                                } else {
+                                    const float fx = static_cast<float>(
+                                        value_number(i->v_x) + (draw_layer ? draw_layer->x - draw_layer->origin_x : 0));
+                                    const float fy = static_cast<float>(
+                                        value_number(i->v_y) + (draw_layer ? draw_layer->y - draw_layer->origin_y : 0));
+                                    q.rx_q8 = static_cast<std::int32_t>(fx * 256.0f + (fx >= 0.0f ? 0.5f : -0.5f)) + sc.dx_off_q8;
+                                    q.ry_q8 = static_cast<std::int32_t>(fy * 256.0f + (fy >= 0.0f ? 0.5f : -0.5f)) + sc.dy_off_q8;
+                                }
+                                q.w_q8 = sc.dw_q8;
+                                q.h_q8 = sc.dh_q8;
+                                q.s0_q4 = sc.s0;
+                                q.t0_q4 = sc.t0;
+                                q.s1_q4 = sc.s1;
+                                q.t1_q4 = sc.t1;
+                                q.tint = sc.tint;
+                                q.alpha8 = sc.a8;
+                                s_inst_batch.push_back(q);
+                            } else {
+                                if (idx_is_i32)
+                                    old_index = static_cast<double>(i->v_image_index.as_int32());
+                                const double dx = value_number(i->v_x) +
+                                                  (draw_layer ? draw_layer->x - draw_layer->origin_x : 0);
+                                const double dy = value_number(i->v_y) +
+                                                  (draw_layer ? draw_layer->y - draw_layer->origin_y : 0);
+                                const double sx = value_number(i->v_image_xscale);
+                                const double sy = value_number(i->v_image_yscale);
+                                const double ang = fast_ang_zero ? 0.0 : value_number(i->v_image_angle);
+                                bool on_screen = true;
+                                if (!(ang == 0.0 && sc.valid && sc.sprite_id == animated_sprite) &&
+                                    view_active && assets.sprite_exists(animated_sprite)) {
+                                    on_screen = !dsi_cull_sprite_offscreen(
+                                        assets.sprite(animated_sprite), dx, dy, sx, sy, ang,
+                                        view_x, view_y, view_w, view_h);
+                                }
+                                if (on_screen) {
+                                    const double ialpha = value_number(i->v_image_alpha);
+                                    flush_inst_batch();
+                                    assets.draw_sprite_dsi_cached(bg_canvas, sc, animated_sprite, old_index,
+                                                                  dx, dy, sx, sy, ang, iblend, ialpha);
+                                }
+                            }
+#else
+                            if (idx_is_i32)
+                                old_index = static_cast<double>(i->v_image_index.as_int32());
+                            const double dx = value_number(i->v_x) +
+                                              (draw_layer ? draw_layer->x - draw_layer->origin_x : 0);
+                            const double dy = value_number(i->v_y) +
+                                              (draw_layer ? draw_layer->y - draw_layer->origin_y : 0);
+                            const double sx = value_number(i->v_image_xscale);
+                            const double sy = value_number(i->v_image_yscale);
+                            const double ang = value_number(i->v_image_angle);
                             assets.draw_sprite(bg_canvas, animated_sprite, old_index,
-                                               value_number(i->v_x) +
-                                                   (draw_layer ? draw_layer->x - draw_layer->origin_x : 0),
-                                               value_number(i->v_y) +
-                                                   (draw_layer ? draw_layer->y - draw_layer->origin_y : 0),
-                                               value_number(i->v_image_xscale),
-                                               value_number(i->v_image_yscale),
-                                               value_number(i->v_image_angle),
+                                               dx, dy, sx, sy, ang,
                                                static_cast<unsigned>(uint32_number(i->v_image_blend)),
                                                value_number(i->v_image_alpha));
+#endif
+                        }
                     }
-                    const int animated_object = i->object;
-                    const double image_speed = value_number(i->v_image_speed);
-                    if (animated_sprite >= 0 && image_speed != 0) {
+                    if (animated_sprite >= 0 &&
+                        !(i->v_image_speed.is_int32() && i->v_image_speed.as_int32() == 0)) {
+                        const int animated_object = i->object;
+                        const double image_speed = value_number(i->v_image_speed);
+                        if (image_speed != 0) {
+                            if (i->v_image_index.is_int32())
+                                old_index = static_cast<double>(i->v_image_index.as_int32());
                         const auto frame_count = assets.sprite(animated_sprite).frames.size();
                         if (frame_count) {
                             const double count = static_cast<double>(frame_count),
@@ -12048,9 +13670,17 @@ struct GameSession::Impl {
                                 event(i, 7, 7);
                             if (i->alive && i->object == animated_object &&
                                 number(i->v_sprite_index) == animated_sprite &&
-                                value_number(i->v_image_index) == next_index)
-                                i->v_image_index =
-                                    std::fmod(std::fmod(next_index, count) + count, count);
+                                value_number(i->v_image_index) == next_index) {
+                                double wrapped = next_index;
+                                if (wrapped >= count)
+                                    wrapped -= count;
+                                else if (wrapped < 0.0)
+                                    wrapped += count;
+                                if (wrapped < 0.0 || wrapped >= count)
+                                    wrapped = std::fmod(std::fmod(next_index, count) + count, count);
+                                i->v_image_index = wrapped;
+                            }
+                        }
                         }
                     }
                     if (draw_layer)
@@ -12068,6 +13698,9 @@ struct GameSession::Impl {
                     }
                 }
             }
+#if REGML_DSI
+            flush_inst_batch();
+#endif
             auto trailing_visual_start =
                 profile_tick_timing ? ProfileClock::now() : ProfileClock::time_point{};
             draw_world_before(std::numeric_limits<double>::lowest());
@@ -12167,9 +13800,7 @@ struct GameSession::Impl {
                 draw_phase_start = now;
             }
             allocation_stage = "draw end events";
-            for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && i->frame_visible)
-                    event(i, event_draw, event_draw_end);
+            if (any_extra_draw) run_extra_draw_event(snapshot, event_draw_end);
             if (app_surface_id != 0) {
                 surface_target = 0;
                 surface_target_stack.clear();
@@ -12179,24 +13810,15 @@ struct GameSession::Impl {
             }
             assets.view(0, 0, 1, 1, 0, 0);
             allocation_stage = "post-draw events";
-            for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && i->frame_visible)
-                    event(i, event_draw, event_draw_post);
+            if (any_extra_draw) run_extra_draw_event(snapshot, event_draw_post);
             allocation_stage = "GUI draw begin events";
             gui_draw_active = true;
             update_gui_transform();
-            for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && i->frame_visible)
-                    event(i, event_draw, event_draw_gui_begin);
+            if (any_extra_draw) run_extra_draw_event(snapshot, event_draw_gui_begin);
             allocation_stage = "GUI draw events";
-            for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && i->frame_visible)
-                    event(i, event_draw, event_draw_gui);
+            if (any_extra_draw) run_extra_draw_event(snapshot, event_draw_gui);
             allocation_stage = "GUI draw end events";
-            for (const auto &i : snapshot) {
-                if (i->alive && !i->deactivated && i->frame_visible)
-                    event(i, event_draw, event_draw_gui_end);
-            }
+            if (any_extra_draw) run_extra_draw_event(snapshot, event_draw_gui_end);
             gui_draw_active = false;
             assets.view(0, 0, 1, 1, 0, 0);
 #if REGML_DSI
@@ -12238,8 +13860,22 @@ struct GameSession::Impl {
             std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
 #if REGML_DSI
             if (++oom_skip_streak <= 4) {
-                std::printf("OOM in %s: frame %zu skipped\n", allocation_stage, frame);
+                const std::size_t oom_fr = static_cast<std::size_t>(mallinfo().fordblks);
+                std::size_t oom_blk = 0;
+                for (std::size_t kb = 1024; kb >= 16; kb >>= 1) {
+                    if (void *tp = std::malloc(kb * 1024u)) {
+                        oom_blk = kb;
+                        std::free(tp);
+                        break;
+                    }
+                }
+                char oom_msg[96];
+                std::snprintf(oom_msg, sizeof(oom_msg), "OOM %s f=%zu r=%d>%d s=%d fr=%zu b=%zuK\n",
+                              allocation_stage, frame, current_room, pending_room, dsi_er_step, oom_fr, oom_blk);
+                std::fputs(oom_msg, stdout);
                 std::fflush(stdout);
+                regml::dsi_perf_log_printf("%s", oom_msg);
+                regml::dsi_perf_log_flush();
                 return;
             }
 #endif
@@ -12353,6 +13989,7 @@ GameSession::TickProfile GameSession::take_tick_profile() noexcept {
     profile.text_ms = impl_->canvas.take_text_profile_ms();
     return profile;
 }
+[[gnu::section(".twl"), gnu::optimize("Os")]]
 void GameSession::text_input(std::string_view text) {
     auto &kb = impl_->engine.at("keyboard_string");
     if (!kb.is_string())

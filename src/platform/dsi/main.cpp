@@ -1,6 +1,10 @@
 #include "lookup.hpp"
 #include "platform/dsi/aot.hpp"
 #include "platform/dsi/gpu.hpp"
+#define REGML_PERF_LOG_IMPL 1
+#include "platform/dsi/perf_log.hpp"
+#define REGML_SAVE_STORE_IMPL 1
+#include "platform/dsi/save_store.hpp"
 #include "play.hpp"
 #include <cctype>
 #include <cerrno>
@@ -174,7 +178,9 @@ int main(int argc, char **argv) {
         } else {
             options.save_directory = "/reGML/saves";
         }
-        ensure_directory_exists(options.save_directory);
+        regml::dsi_save_store_init();
+        if (!regml::dsi_raw_save_active())
+            ensure_directory_exists(options.save_directory);
         options.speed_controls = true;
         const auto game_directory = package.parent_path();
         if (std::filesystem::exists(game_directory / "regml-speed.txt")) {
@@ -203,6 +209,7 @@ int main(int argc, char **argv) {
             options.profile_log = game_directory / "regml-profile.csv";
         }
 
+        regml::dsi_perf_log_init();
         std::printf("Starting play_game...\n");
         std::fflush(stdout);
         const auto report = regml::play_game(package, options);

@@ -3137,6 +3137,10 @@ return static_cast<double>(buffers.at(static_cast<int>(n(0))).bytes.size());
                     error.clear();
                     return std::filesystem::is_regular_file(game_dir / requested, error);
                 }
+#if REGML_DSI
+                if (dsi_raw_save_active() && dsi_raw_save_exists(requested_text))
+                    return true;
+#endif
                 if (std::filesystem::is_regular_file(save_path(requested_text), error))
                     return true;
                 error.clear();
@@ -3152,8 +3156,18 @@ return static_cast<double>(buffers.at(static_cast<int>(n(0))).bytes.size());
         auto text = [&](std::size_t i) { return builtin_text(args, i); };
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
+#if REGML_DSI
+                if (dsi_raw_save_active()) {
+                    dsi_raw_save_delete(text(0));
+                    return std::monostate{};
+                }
+#endif
+#if REGML_DSI
+                std::remove(save_path(text(0)).string().c_str());
+#else
                 std::error_code error;
                 std::filesystem::remove(save_path(text(0)), error);
+#endif
                 return std::monostate{};
     }
     REGML_TWL Value builtin_h_file_copy(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
@@ -3180,6 +3194,39 @@ return static_cast<double>(buffers.at(static_cast<int>(n(0))).bytes.size());
                     } else if (!std::filesystem::is_regular_file(source, error))
                         source = game_dir / requested;
                 }
+#if REGML_DSI
+                if (dsi_raw_save_active()) {
+                    std::string data;
+                    if (!requested.has_parent_path() && !is_absolute_or_device_path(requested, requested_text) &&
+                        dsi_raw_save_read(requested_text, data))
+                        return dsi_raw_save_write(text(1), data);
+                    FILE *in = std::fopen(source.string().c_str(), "rb");
+                    if (!in)
+                        return false;
+                    char cbuf[512];
+                    std::size_t rn = 0;
+                    while ((rn = std::fread(cbuf, 1u, sizeof(cbuf), in)) > 0u)
+                        data.append(cbuf, rn);
+                    std::fclose(in);
+                    return dsi_raw_save_write(text(1), data);
+                }
+#endif
+#if REGML_DSI
+                const auto destination = save_path(text(1));
+                if (!prepare_save_directory())
+                    return false;
+                FILE *in_f = std::fopen(source.string().c_str(), "rb");
+                if (!in_f) return false;
+                FILE *out_f = std::fopen(destination.string().c_str(), "wb");
+                if (!out_f) { std::fclose(in_f); return false; }
+                char cbuf[512];
+                std::size_t rn = 0;
+                while ((rn = std::fread(cbuf, 1u, sizeof(cbuf), in_f)) > 0u)
+                    std::fwrite(cbuf, 1u, rn, out_f);
+                std::fclose(in_f);
+                std::fclose(out_f);
+                return true;
+#else
                 const auto destination = save_path(text(1));
                 if (!prepare_save_directory() || !std::filesystem::is_regular_file(source, error))
                     return false;
@@ -3187,6 +3234,7 @@ return static_cast<double>(buffers.at(static_cast<int>(n(0))).bytes.size());
                 std::filesystem::copy_file(source, destination,
                                            std::filesystem::copy_options::overwrite_existing, error);
                 return !error;
+#endif
     }
     REGML_TWL Value builtin_h_file_rename(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
         auto save_path = [&](std::string str) {
@@ -3198,12 +3246,27 @@ return static_cast<double>(buffers.at(static_cast<int>(n(0))).bytes.size());
         auto text = [&](std::size_t i) { return builtin_text(args, i); };
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
+#if REGML_DSI
+                if (dsi_raw_save_active()) {
+                    std::string data;
+                    if (!dsi_raw_save_read(text(0), data))
+                        return false;
+                    if (!dsi_raw_save_write(text(1), data))
+                        return false;
+                    dsi_raw_save_delete(text(0));
+                    return true;
+                }
+#endif
                 const auto from = save_path(text(0)), to = save_path(text(1));
-                std::error_code error;
                 if (!prepare_save_directory())
                     return false;
+#if REGML_DSI
+                return std::rename(from.string().c_str(), to.string().c_str()) == 0;
+#else
+                std::error_code error;
                 std::filesystem::rename(from, to, error);
                 return !error;
+#endif
     }
     Value builtin_h_steam_file_delete(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
         auto save_path = [&](std::string str) {
@@ -3331,6 +3394,65 @@ return std::monostate{};
                 const bool is_read = name == "file_text_open_read";
                 if (!is_read && !prepare_save_directory())
                     return std::int32_t{-1};
+#if REGML_DSI
+                if (dsi_raw_save_active() && !is_absolute_or_device_path(requested, requested_text) &&
+                    !requested.has_parent_path()) {
+                    DsiRawTextFile *slot = find_raw_file(-1);
+                    if (!slot)
+                        return std::int32_t{-1};
+                    if (!is_read) {
+                        slot->id = next_file++;
+                        slot->name = requested_text;
+                        slot->buf.clear();
+                        slot->pos = 0;
+                        slot->write = true;
+                        if (name == "file_text_open_append")
+                            dsi_raw_save_read(requested_text, slot->buf);
+                        return std::int32_t{slot->id};
+                    } else {
+                        std::string existing;
+                        if (dsi_raw_save_read(requested_text, existing)) {
+                            slot->id = next_file++;
+                            slot->name = requested_text;
+                            slot->buf = std::move(existing);
+                            slot->pos = 0;
+                            slot->write = false;
+                            return std::int32_t{slot->id};
+                        }
+                    }
+                }
+                const char *fmode = is_read                           ? "rb"
+                                    : name == "file_text_open_append" ? "ab"
+                                                                      : "wb";
+                std::FILE *fp = nullptr;
+                if (!is_read) {
+                    fp = std::fopen(save_path(requested_text).string().c_str(), fmode);
+                } else if (is_absolute_or_device_path(requested, requested_text)) {
+                    fp = std::fopen(requested.string().c_str(), fmode);
+                } else if (requested.has_parent_path()) {
+                    fp = std::fopen(requested.string().c_str(), fmode);
+                    if (!fp)
+                        fp = std::fopen((game_dir / requested).string().c_str(), fmode);
+                } else {
+                    fp = std::fopen(save_path(requested_text).string().c_str(), fmode);
+                    if (!fp) {
+                        fp = std::fopen(requested.string().c_str(), fmode);
+                        if (!fp)
+                            fp = std::fopen((game_dir / requested).string().c_str(), fmode);
+                    }
+                }
+                if (!fp)
+                    return std::int32_t{-1};
+                for (auto &sf : dsi_std_files) {
+                    if (sf.id < 0) {
+                        sf.id = next_file++;
+                        sf.fp = fp;
+                        return std::int32_t{sf.id};
+                    }
+                }
+                std::fclose(fp);
+                return std::int32_t{-1};
+#else
                 const auto mode = is_read                           ? std::ios::in
                                   : name == "file_text_open_append" ? std::ios::out | std::ios::app
                                                                     : std::ios::out | std::ios::trunc;
@@ -3356,53 +3478,144 @@ return std::monostate{};
                 const auto id = next_file++;
                 files.emplace(id, std::move(file));
                 return std::int32_t{id};
+#endif
     }
     REGML_TWL Value builtin_h_file_text_close(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
         auto n = [&](std::size_t i) { return builtin_n(name, args, i); };
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
-                files.erase(static_cast<int>(n(0)));
+                const int fid = static_cast<int>(n(0));
+#if REGML_DSI
+                if (auto *rf = find_raw_file(fid)) {
+                    if (rf->write)
+                        dsi_raw_save_write(rf->name, rf->buf);
+                    rf->id = -1;
+                    rf->name.clear();
+                    rf->buf.clear();
+                    rf->pos = 0;
+                    rf->write = false;
+                    return std::monostate{};
+                }
+                for (auto &sf : dsi_std_files) {
+                    if (sf.id == fid) {
+                        if (sf.fp) std::fclose(sf.fp);
+                        sf.id = -1;
+                        sf.fp = nullptr;
+                        break;
+                    }
+                }
+#else
+                files.erase(fid);
+#endif
                 return std::monostate{};
     }
     REGML_TWL Value builtin_h_file_text_write_string(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
+#if !REGML_DSI
         auto text_file = [&](std::size_t index) -> std::fstream * {
                 if (index >= args.size())
                     throw Error(ErrorKind::vm, "missing built-in argument");
                 const auto found = files.find(static_cast<int>(value_number(args[index])));
                 return found == files.end() ? nullptr : found->second.get();
             };
+#endif
         auto text = [&](std::size_t i) { return builtin_text(args, i); };
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
+#if REGML_DSI
+                if (!args.empty()) {
+                    const int fid = static_cast<int>(value_number(args[0]));
+                    const auto s = text(1);
+                    if (auto *rf = find_raw_file(fid)) { rf->buf += s; return std::monostate{}; }
+                    if (std::FILE *fp = find_std_file(fid))
+                        std::fwrite(s.data(), 1u, s.size(), fp);
+                }
+                return std::monostate{};
+#else
                 if (auto *file = text_file(0))
                     *file << text(1);
+#endif
                 return std::monostate{};
     }
     REGML_TWL Value builtin_h_file_text_read_real(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
+#if !REGML_DSI
         auto text_file = [&](std::size_t index) -> std::fstream * {
                 if (index >= args.size())
                     throw Error(ErrorKind::vm, "missing built-in argument");
                 const auto found = files.find(static_cast<int>(value_number(args[index])));
                 return found == files.end() ? nullptr : found->second.get();
             };
+#endif
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
+#if REGML_DSI
+                if (args.empty()) return 0.0;
+                const int fid = static_cast<int>(value_number(args[0]));
+                if (auto *rf = find_raw_file(fid)) {
+                    while (rf->pos < rf->buf.size() &&
+                           (rf->buf[rf->pos] == ' ' || rf->buf[rf->pos] == '\t' ||
+                            rf->buf[rf->pos] == '\r' || rf->buf[rf->pos] == '\n'))
+                        ++rf->pos;
+                    if (rf->pos >= rf->buf.size()) return 0.0;
+                    char *endp = nullptr;
+                    const double v = std::strtod(rf->buf.c_str() + rf->pos, &endp);
+                    if (endp && endp != rf->buf.c_str() + rf->pos)
+                        rf->pos = static_cast<std::size_t>(endp - rf->buf.c_str());
+                    return v;
+                }
+                std::FILE *fp = find_std_file(fid);
+                if (!fp) return 0.0;
+                char nbuf[64];
+                int ch;
+                while ((ch = std::fgetc(fp)) != EOF &&
+                       (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')) {}
+                std::size_t ni = 0;
+                while (ch != EOF && ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ni + 1 < sizeof(nbuf)) {
+                    nbuf[ni++] = static_cast<char>(ch);
+                    ch = std::fgetc(fp);
+                }
+                if (ch != EOF)
+                    std::ungetc(ch, fp);
+                nbuf[ni] = '\0';
+                return ni ? std::strtod(nbuf, nullptr) : 0.0;
+#else
                 auto *file = text_file(0);
                 if (!file)
                     return 0.0;
                 double value = 0;
                 *file >> value;
                 return value;
+#endif
     }
     REGML_TWL Value builtin_h_file_text_read_string(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
+#if !REGML_DSI
         auto text_file = [&](std::size_t index) -> std::fstream * {
                 if (index >= args.size())
                     throw Error(ErrorKind::vm, "missing built-in argument");
                 const auto found = files.find(static_cast<int>(value_number(args[index])));
                 return found == files.end() ? nullptr : found->second.get();
             };
+#endif
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
+#if REGML_DSI
+                if (args.empty()) return std::string{};
+                const int fid = static_cast<int>(value_number(args[0]));
+                if (auto *rf = find_raw_file(fid)) {
+                    std::string value;
+                    while (rf->pos < rf->buf.size() && rf->buf[rf->pos] != '\r' && rf->buf[rf->pos] != '\n')
+                        value.push_back(rf->buf[rf->pos++]);
+                    return value;
+                }
+                std::FILE *fp = find_std_file(fid);
+                if (!fp) return std::string{};
+                std::string value;
+                int ch;
+                while ((ch = std::fgetc(fp)) != EOF && ch != '\r' && ch != '\n')
+                    value.push_back(static_cast<char>(ch));
+                if (ch == '\r' || ch == '\n')
+                    std::ungetc(ch, fp);
+                return value;
+#else
                 auto *file = text_file(0);
                 if (!file)
                     return std::string{};
@@ -3411,61 +3624,120 @@ return std::monostate{};
                        file->peek() != '\n')
                     value.push_back(static_cast<char>(file->get()));
                 return value;
+#endif
     }
     REGML_TWL Value builtin_h_file_text_readln(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
+#if !REGML_DSI
         auto text_file = [&](std::size_t index) -> std::fstream * {
                 if (index >= args.size())
                     throw Error(ErrorKind::vm, "missing built-in argument");
                 const auto found = files.find(static_cast<int>(value_number(args[index])));
                 return found == files.end() ? nullptr : found->second.get();
             };
+#endif
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
+#if REGML_DSI
+                if (args.empty()) return std::monostate{};
+                const int fid = static_cast<int>(value_number(args[0]));
+                if (auto *rf = find_raw_file(fid)) {
+                    while (rf->pos < rf->buf.size() && rf->buf[rf->pos] != '\n') ++rf->pos;
+                    if (rf->pos < rf->buf.size()) ++rf->pos;
+                    return std::monostate{};
+                }
+                if (std::FILE *fp = find_std_file(fid)) {
+                    int ch;
+                    while ((ch = std::fgetc(fp)) != EOF && ch != '\n') {}
+                }
+                return std::monostate{};
+#else
                 auto *file = text_file(0);
                 if (!file)
                     return std::monostate{};
                 std::string line;
                 std::getline(*file, line);
                 return std::monostate{};
+#endif
     }
     REGML_TWL Value builtin_h_file_text_eof(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
+#if !REGML_DSI
         auto text_file = [&](std::size_t index) -> std::fstream * {
                 if (index >= args.size())
                     throw Error(ErrorKind::vm, "missing built-in argument");
                 const auto found = files.find(static_cast<int>(value_number(args[index])));
                 return found == files.end() ? nullptr : found->second.get();
             };
+#endif
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
+#if REGML_DSI
+                if (args.empty()) return true;
+                const int fid = static_cast<int>(value_number(args[0]));
+                if (auto *rf = find_raw_file(fid)) return rf->pos >= rf->buf.size();
+                std::FILE *fp = find_std_file(fid);
+                if (!fp) return true;
+                const int ch = std::fgetc(fp);
+                if (ch == EOF) return true;
+                std::ungetc(ch, fp);
+                return false;
+#else
                 auto *file = text_file(0);
                 return !file || file->peek() == std::char_traits<char>::eof();
+#endif
     }
     REGML_TWL Value builtin_h_file_text_eoln(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
+#if !REGML_DSI
         auto text_file = [&](std::size_t index) -> std::fstream * {
                 if (index >= args.size())
                     throw Error(ErrorKind::vm, "missing built-in argument");
                 const auto found = files.find(static_cast<int>(value_number(args[index])));
                 return found == files.end() ? nullptr : found->second.get();
             };
+#endif
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
+#if REGML_DSI
+                if (args.empty()) return true;
+                const int fid = static_cast<int>(value_number(args[0]));
+                if (auto *rf = find_raw_file(fid))
+                    return rf->pos >= rf->buf.size() || rf->buf[rf->pos] == '\r' || rf->buf[rf->pos] == '\n';
+                std::FILE *fp = find_std_file(fid);
+                if (!fp) return true;
+                const int ch = std::fgetc(fp);
+                if (ch == EOF) return true;
+                std::ungetc(ch, fp);
+                return ch == '\r' || ch == '\n';
+#else
                 auto *file = text_file(0);
                 if (!file)
                     return true;
                 const auto ch = file->peek();
                 return ch == '\r' || ch == '\n' || ch == std::char_traits<char>::eof();
+#endif
     }
     REGML_TWL Value builtin_h_file_text_writeln(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
+#if !REGML_DSI
         auto text_file = [&](std::size_t index) -> std::fstream * {
                 if (index >= args.size())
                     throw Error(ErrorKind::vm, "missing built-in argument");
                 const auto found = files.find(static_cast<int>(value_number(args[index])));
                 return found == files.end() ? nullptr : found->second.get();
             };
+#endif
         (void)name; (void)args; (void)self; (void)other; (void)struct_self;
 
+#if REGML_DSI
+                if (!args.empty()) {
+                    const int fid = static_cast<int>(value_number(args[0]));
+                    if (auto *rf = find_raw_file(fid)) { rf->buf.push_back('\n'); return std::monostate{}; }
+                    if (std::FILE *fp = find_std_file(fid))
+                        std::fputc('\n', fp);
+                }
+                return std::monostate{};
+#else
                 if (auto *file = text_file(0))
                     *file << '\n';
+#endif
                 return std::monostate{};
     }
     REGML_TWL Value builtin_h_ini_open(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
@@ -6087,6 +6359,7 @@ return std::int32_t{valign};
                 if (video_surface >= 0) {
                     forget_surface_texture(video_surface);
                     surfaces.erase(video_surface);
+                    invalidate_surface_cache();
                 }
                 video_surface = -1;
                 const auto requested_text = text(0);
@@ -6105,6 +6378,7 @@ return std::int32_t{valign};
                     video_surface = next_surface++;
                     surfaces.emplace(std::piecewise_construct, std::forward_as_tuple(video_surface),
                                      std::forward_as_tuple(video_player.width(), video_player.height()));
+                    invalidate_surface_cache();
                     surfaces.at(video_surface).clear_transparent();
                 } catch (...) {
                     video_player.close();
@@ -6124,6 +6398,7 @@ return std::int32_t{valign};
                 if (video_surface >= 0) {
                     forget_surface_texture(video_surface);
                     surfaces.erase(video_surface);
+                    invalidate_surface_cache();
                 }
                 video_surface = -1;
                 return std::monostate{};
@@ -6259,8 +6534,10 @@ return surface_depth_disabled;
                 try {
                     surfaces.emplace(std::piecewise_construct, std::forward_as_tuple(id),
                                      std::forward_as_tuple(width, height));
+                    invalidate_surface_cache();
                 } catch (const std::bad_alloc &) {
                     surfaces.erase(id);
+                    invalidate_surface_cache();
                     return std::int32_t{-1};
                 }
                 surfaces.at(id).clear_transparent();
@@ -6321,6 +6598,7 @@ return surface_depth_disabled;
 #endif
                     try {
                         surfaces.at(id) = Canvas(width, height);
+                        invalidate_surface_cache();
                     } catch (const std::bad_alloc &) {
                         return std::monostate{};
                     }
@@ -6359,10 +6637,10 @@ return std::int32_t{surface_texture_handle(static_cast<int>(n(0)))};
                 if (id == 0)
                     return std::int32_t{name == "surface_get_width" ? this->canvas.logical_width()
                                                                     : this->canvas.logical_height()};
-                if (!surfaces.contains(id))
+                const auto sit = surfaces.find(id);
+                if (sit == surfaces.end())
                     return std::int32_t{-1};
-                const auto &surface = surfaces.at(id);
-                return std::int32_t{name == "surface_get_width" ? surface.width() : surface.height()};
+                return std::int32_t{name == "surface_get_width" ? sit->second.width() : sit->second.height()};
     }
     REGML_TWL Value builtin_h_surface_getpixel(std::string_view name, std::span<const Value> args, const InstancePtr &self, const InstancePtr &other, const StructPtr &struct_self) {
         auto n = [&](std::size_t i) { return builtin_n(name, args, i); };
@@ -6436,6 +6714,7 @@ return std::int32_t{surface_texture_handle(static_cast<int>(n(0)))};
                 std::erase(surface_target_stack, id);
                 forget_surface_texture(id);
                 surfaces.erase(id);
+                invalidate_surface_cache();
                 sync_target_draw_state(current_canvas());
                 return std::monostate{};
     }
@@ -9619,6 +9898,7 @@ return std::log2(n(0));
                     app_surface_id = next_surface++;
                     auto [it, inserted] = surfaces.emplace(app_surface_id,
                                                            Canvas(canvas.logical_width(), canvas.logical_height()));
+                    invalidate_surface_cache();
                     (void)inserted;
                     it->second.clear_transparent();
                     configure_blend(it->second);
@@ -10979,6 +11259,9 @@ REGML_TWL static bool builtin_values_equal(const Value &a, const Value &b) {
     }
 
 
+#if REGML_DSI
+    [[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+#endif
     static void register_all_builtins(BuiltinRegistry &r) {
         REGML_TWL_RODATA static const BuiltinEntry kInitialEntries[] = {
                 {"method", &Impl::builtin_h_method, -1, kBuiltinNone},

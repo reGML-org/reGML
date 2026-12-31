@@ -14,6 +14,7 @@
 #include "platform/wii/renderer.hpp"
 #elif REGML_DSI
 #include "platform/dsi/gpu.hpp"
+#include "platform/dsi/perf_log.hpp"
 #include "platform/dsi/renderer.hpp"
 #include <nds.h>
 namespace regml {
@@ -1157,6 +1158,24 @@ void draw_console_error(Canvas &canvas, std::string_view title, std::string_view
     canvas.text(16, 466, "Press any button to close");
 }
 } // namespace
+#if REGML_DSI_PERF_LOG
+[[gnu::section(".twl"), gnu::optimize("Os"), gnu::noinline]]
+static void dsi_perf_log_p30(std::size_t fnum, std::uint32_t n,
+                             std::uint64_t tk, std::uint64_t au, std::uint64_t pr, std::uint64_t mx,
+                             double lg_ms, double dr_ms, double ev_ms,
+                             std::size_t dc, std::size_t vr_bytes) noexcept {
+    constexpr double kTimerHz = static_cast<double>(BUS_CLOCK) / 1024.0;
+    const double tot = static_cast<double>(tk + au + pr);
+    const double fps30 = tot > 0.0 ? (static_cast<double>(n) * kTimerHz / tot) : 0.0;
+    const double avg_tk = n > 0 ? (static_cast<double>(tk) * (1000.0 / kTimerHz) / static_cast<double>(n)) : 0.0;
+    regml::dsi_perf_log_printf(
+        "[F%zu] %.1ffps tk%.1f mx%.0f lg%.1f dr%.1f ev%.1f dc%zu vr%zuK\n",
+        fnum, fps30, avg_tk, static_cast<double>(mx) * (1000.0 / kTimerHz),
+        lg_ms, dr_ms, ev_ms, dc, vr_bytes / 1024u);
+    regml::dsi_perf_log_flush();
+}
+#endif
+
 PlayReport play_game(const std::filesystem::path &package, const PlayOptions &options) {
     FrameProfileLog profile(options.profile_log);
     std::ofstream trace;
@@ -1370,8 +1389,14 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                 const std::size_t pre_fnum = session.frames();
                 const bool dsi_prof_this =
                     pre_fnum == 59 || pre_fnum == 119 || pre_fnum == 179 || ((pre_fnum + 1) % 300) == 0;
+#if REGML_DSI_PERF_LOG
+                const bool dsi_perf_this = ((pre_fnum + 1) % 30) == 0;
+                if (dsi_prof_this || dsi_perf_this)
+                    session.profile_tick(true);
+#else
                 if (dsi_prof_this)
                     session.profile_tick(true);
+#endif
                 extern std::uint32_t g_dsi_dec_cnt, g_dsi_rel_cnt, g_dsi_aot_ok, g_dsi_aot_deopt, g_dsi_aot_state;
                 extern std::uint64_t g_dsi_dec_ticks, g_dsi_dec_last_ticks, g_dsi_lg_ticks, g_dsi_dr_ticks;
                 extern int g_dsi_dec_last_code;
@@ -1430,21 +1455,15 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                 dsi_win_aot_ok += a_ok;
                 dsi_win_aot_deopt += a_dp;
                 dsi_win_dec_ticks += d_tk;
-                if (dsi_tk_this > 1094u && dsi_room_spikes < 0) {
-                    constexpr double kTkMs = 1000.0 / (static_cast<double>(BUS_CLOCK) / 1024.0);
+#if REGML_DSI_PERF_LOG
+                if (dsi_tk_this > 1094u && dsi_room_spikes < 3) {
                     ++dsi_room_spikes;
-                    std::printf("SP f=%zu tk=%.0f lg=%.0f dr=%.0f dc=%u/%.0f(%d) a=%u/%u\n",
-                                session.frames(),
-                                static_cast<double>(dsi_tk_this) * kTkMs,
-                                static_cast<double>(g_dsi_lg_ticks) * kTkMs,
-                                static_cast<double>(g_dsi_dr_ticks) * kTkMs,
-                                static_cast<unsigned>(d_cnt),
-                                static_cast<double>(d_tk) * kTkMs,
-                                d_cnt ? g_dsi_dec_last_code : -1,
-                                static_cast<unsigned>(a_ok),
-                                static_cast<unsigned>(a_dp));
-                    std::fflush(stdout);
+                    constexpr double kSpikeMs = 1000.0 / (static_cast<double>(BUS_CLOCK) / 1024.0);
+                    regml::dsi_perf_log_printf("SPIKE f=%zu tk=%.1f\n",
+                                               session.frames(),
+                                               static_cast<double>(dsi_tk_this) * kSpikeMs);
                 }
+#endif
                 if (dsi_tk_this > dsi_max_tk)
                     dsi_max_tk = dsi_tk_this;
                 if (dsi_tk_this + dsi_au_this > 1094u) // > ~33.4 ms (misses 30 fps VBlank)
@@ -1454,52 +1473,63 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                 dsi_pres_accum += (dsi_p1 - dsi_p0);
                 ++dsi_window_frames;
                 const std::size_t fnum = session.frames();
+#if REGML_DSI_PERF_LOG
+                static std::uint64_t p30_tk = 0, p30_au = 0, p30_pr = 0, p30_mx = 0;
+                static std::uint32_t p30_n = 0;
+                p30_tk += dsi_tk_this;
+                p30_au += dsi_au_this;
+                p30_pr += (dsi_p1 - dsi_p0);
+                if (dsi_tk_this > p30_mx) p30_mx = dsi_tk_this;
+                ++p30_n;
+                if (dsi_prof_this || dsi_perf_this) {
+#else
                 if (dsi_prof_this) {
+#endif
                     const auto tp = session.take_tick_profile();
                     session.profile_tick(false);
                     constexpr double kTimerHz = static_cast<double>(BUS_CLOCK) / 1024.0;
-                    const double total_s = static_cast<double>(dsi_tick_accum + dsi_audio_accum + dsi_pres_accum) / kTimerHz;
-                    const double fps = total_s > 0.0 ? (static_cast<double>(dsi_window_frames) / total_s) : 0.0;
-                    const double inv_frames_ms = dsi_window_frames > 0
-                        ? (1000.0 / (kTimerHz * static_cast<double>(dsi_window_frames)))
-                        : 0.0;
-                    const double avg_tick_ms = static_cast<double>(dsi_tick_accum) * inv_frames_ms;
-                    const double avg_audio_ms = static_cast<double>(dsi_audio_accum) * inv_frames_ms;
-                    const double avg_pres_ms = static_cast<double>(dsi_pres_accum) * inv_frames_ms;
-                    const double max_tk_ms = static_cast<double>(dsi_max_tk) * (1000.0 / kTimerHz);
                     std::size_t vr_cnt = 0, vr_bytes = 0, vr_evicts = 0;
                     regml::dsi_gpu_cache_stats(vr_cnt, vr_bytes, vr_evicts);
-                    const std::size_t d_evicts = vr_evicts - dsi_prev_evicts;
-                    dsi_prev_evicts = vr_evicts;
                     const std::size_t draw_calls = regml::dsi_gpu_frame_draw_calls();
-                    std::printf("F%zu: %.1ffps tk=%.1f mx=%.1f ov=%zu p=%.1f\n",
-                                fnum, fps, avg_tick_ms, max_tk_ms, dsi_over_budget, avg_pres_ms);
-                    std::printf(" au=%.1f lg=%.1f dr=%.1f ev=%.1f vr=%zuK/%zu e=%zu\n",
-                                avg_audio_ms, tp.logic_ms, tp.draw_ms, tp.draw_event_ms,
-                                vr_bytes / 1024u, vr_cnt, d_evicts);
-                    std::printf(" d=%zu tx=%.1f sp=%.1f tv=%.1f h=%d:%.1f(%zu)\n",
-                                draw_calls, tp.draw_text_builtin_ms, tp.draw_image_builtin_ms, tp.draw_tile_ms,
-                                tp.hottest_draw_code, tp.hottest_draw_ms, tp.hottest_draw_insns);
                     extern char g_dsi_aot_load_status[24];
-                    std::printf(" dc=%u/%.0fms a=%u/%u/%u %s\n",
-                                static_cast<unsigned>(dsi_win_dec),
-                                static_cast<double>(dsi_win_dec_ticks) * (1000.0 / kTimerHz),
-                                static_cast<unsigned>(dsi_win_aot_ok),
-                                static_cast<unsigned>(dsi_win_aot_deopt),
-                                static_cast<unsigned>(g_dsi_aot_state),
-                                g_dsi_aot_load_status);
-                    std::fflush(stdout);
-                    dsi_tick_accum = 0;
-                    dsi_audio_accum = 0;
-                    dsi_pres_accum = 0;
-                    dsi_max_tk = 0;
-                    dsi_over_budget = 0;
-                    dsi_window_frames = 0;
-                    dsi_win_dec = 0;
-                    dsi_win_rel = 0;
-                    dsi_win_aot_ok = 0;
-                    dsi_win_aot_deopt = 0;
-                    dsi_win_dec_ticks = 0;
+#if REGML_DSI_PERF_LOG
+                    if (dsi_perf_this) {
+                        dsi_perf_log_p30(fnum, p30_n, p30_tk, p30_au, p30_pr, p30_mx,
+                                         tp.logic_ms, tp.draw_ms, tp.draw_event_ms,
+                                         draw_calls, vr_bytes);
+                        p30_tk = p30_au = p30_pr = p30_mx = 0;
+                        p30_n = 0;
+                    }
+#endif
+                    if (dsi_prof_this) {
+                        const double total_s = static_cast<double>(dsi_tick_accum + dsi_audio_accum + dsi_pres_accum) / kTimerHz;
+                        const double fps = total_s > 0.0 ? (static_cast<double>(dsi_window_frames) / total_s) : 0.0;
+                        const double inv_frames_ms = dsi_window_frames > 0
+                            ? (1000.0 / (kTimerHz * static_cast<double>(dsi_window_frames)))
+                            : 0.0;
+                        const double avg_tick_ms = static_cast<double>(dsi_tick_accum) * inv_frames_ms;
+                        const double avg_audio_ms = static_cast<double>(dsi_audio_accum) * inv_frames_ms;
+                        const double max_tk_ms = static_cast<double>(dsi_max_tk) * (1000.0 / kTimerHz);
+                        dsi_prev_evicts = vr_evicts;
+                        std::printf("\n[F%zu] %.1ffps tk%.1f mx%.0f\n",
+                                    fnum, fps, avg_tick_ms, max_tk_ms);
+                        std::printf(" lg %.1f  dr %.1f  ev %.1f  au %.1f\n",
+                                    tp.logic_ms, tp.draw_ms, tp.draw_event_ms, avg_audio_ms);
+                        std::printf(" dc %zu  vr %zuK  %s\n",
+                                    draw_calls, vr_bytes / 1024u, g_dsi_aot_load_status);
+                        std::fflush(stdout);
+                        dsi_tick_accum = 0;
+                        dsi_audio_accum = 0;
+                        dsi_pres_accum = 0;
+                        dsi_max_tk = 0;
+                        dsi_over_budget = 0;
+                        dsi_window_frames = 0;
+                        dsi_win_dec = 0;
+                        dsi_win_rel = 0;
+                        dsi_win_aot_ok = 0;
+                        dsi_win_aot_deopt = 0;
+                        dsi_win_dec_ticks = 0;
+                    }
                 }
 #endif
                 present_end = profile.enabled() ? Clock::now() : Clock::time_point{};
@@ -1512,9 +1542,18 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                 }
 #endif
             } catch (const Error &error) {
+#if REGML_DSI
+                const auto ek = error_kind_name(error.kind());
+                regml::dsi_perf_log_printf("ERR %.*s: %s\n", static_cast<int>(ek.size()), ek.data(), error.what());
+                regml::dsi_perf_log_flush();
+#endif
                 show_reGML_error(error);
                 throw;
             } catch (const std::exception &error) {
+#if REGML_DSI
+                regml::dsi_perf_log_printf("EXC: %s\n", error.what());
+                regml::dsi_perf_log_flush();
+#endif
                 show_error("reGML Error", error.what());
                 throw;
             }

@@ -26,7 +26,14 @@ extern "C" std::uint32_t SYS_GetArena2Size(void);
 #include <bzlib.h>
 #endif
 namespace regml {
+#if REGML_DSI
+#include <cerrno>
+std::uint64_t dsi_timer_ticks() noexcept;
+#endif
 namespace {
+#if REGML_DSI
+void dsi_fast_font_invalidate_hook() noexcept;
+#endif
 #if REGML_WII
 std::size_t wii_available_memory_bytes() noexcept {
     const auto heap = mallinfo();
@@ -710,6 +717,9 @@ GameAssets::GameAssets(const Package &package, const std::filesystem::path &dire
             }
         }
         fonts_.push_back(std::move(font));
+#if REGML_DSI
+        dsi_fast_font_invalidate_hook();
+#endif
     }
     background_regions_.reserve(backgrounds_.size());
     for (const auto pointer : backgrounds_)
@@ -792,6 +802,9 @@ int GameAssets::add_sprite_font(int sprite_id,
     font.atlas = atlas.get();
     dynamic_font_atlases_.push_back(std::move(atlas));
     fonts_.push_back(std::move(font));
+#if REGML_DSI
+    dsi_fast_font_invalidate_hook();
+#endif
     return static_cast<int>(fonts_.size() - 1);
 }
 std::uint32_t GameAssets::find_region_index(std::size_t pointer) const noexcept {
@@ -1402,7 +1415,7 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
         }
         s_texpack_file = std::fopen(dsi_texpack_path_.string().c_str(), "rb");
         if (s_texpack_file)
-            std::setvbuf(s_texpack_file, nullptr, _IOFBF, 32768);
+            std::setvbuf(s_texpack_file, nullptr, _IONBF, 0);
         s_cached_texpack_path = dsi_texpack_path_;
     }
     if (!s_texpack_file)
@@ -1664,9 +1677,62 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                                        });
             if (it != dsi_texpack_rects_.end() &&
                 std::tie(it->page, it->rx, it->ry, it->rw, it->rh) == key) {
-                if (std::fseek(s_texpack_file, static_cast<long>(it->data_offset), SEEK_SET) != 0 ||
-                    std::fread(out.data(), 2U, out.size(), s_texpack_file) != out.size()) {
-                    std::clearerr(s_texpack_file);
+                std::size_t got = 0;
+                const std::size_t total_bytes = out.size() * 2U;
+                static long s_texpack_pos = -1;
+                const long want_pos = static_cast<long>(it->data_offset);
+                int _sk = -9;
+                int _er = 0;
+                if (s_texpack_file) {
+                    errno = 0;
+                    _sk = (s_texpack_pos == want_pos)
+                              ? 0
+                              : std::fseek(s_texpack_file, want_pos, SEEK_SET);
+                    if (_sk == 0) {
+                        const std::size_t n = std::fread(out.data(), 1U, total_bytes, s_texpack_file);
+                        got = n / 2U;
+                        s_texpack_pos = (n == total_bytes) ? (want_pos + static_cast<long>(n)) : -1;
+                    } else {
+                        s_texpack_pos = -1;
+                    }
+                    _er = errno;
+                }
+                if (got != out.size()) {
+                    s_texpack_pos = -1;
+                    if (s_texpack_file) std::fclose(s_texpack_file);
+                    s_texpack_file = std::fopen(dsi_texpack_path_.string().c_str(), "rb");
+                    if (s_texpack_file) {
+                        std::setvbuf(s_texpack_file, nullptr, _IONBF, 0);
+                        errno = 0;
+                        _sk = std::fseek(s_texpack_file, want_pos, SEEK_SET);
+                        if (_sk == 0) {
+                            const std::size_t n = std::fread(out.data(), 1U, total_bytes, s_texpack_file);
+                            got = n / 2U;
+                            s_texpack_pos = (n == total_bytes) ? (want_pos + static_cast<long>(n)) : -1;
+                        }
+                        _er = errno;
+                    }
+                }
+                if (got != out.size()) {
+                    // no$gba / libfat fucks up EIO on big reads at high offsets... retry in 4k chunks.
+                    std::ifstream tf(dsi_texpack_path_, std::ios::binary);
+                    if (tf) {
+                        tf.seekg(static_cast<std::streamoff>(it->data_offset), std::ios::beg);
+                        char *dst = reinterpret_cast<char *>(out.data());
+                        std::size_t done = 0;
+                        while (done < total_bytes) {
+                            const std::size_t chunk = std::min<std::size_t>(4096U, total_bytes - done);
+                            tf.read(dst + done, static_cast<std::streamsize>(chunk));
+                            const std::size_t n = static_cast<std::size_t>(tf.gcount());
+                            if (n == 0)
+                                break;
+                            done += n;
+                        }
+                        got = done / 2U;
+                    }
+                }
+                if (got != out.size()) {
+                    if (s_texpack_file) std::clearerr(s_texpack_file);
                     out.clear();
                     return false;
                 }
@@ -1699,10 +1765,12 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                     return true;
                 }
             }
+            std::printf("TP_MISS p=%d %d,%d %dx%d n=%zu\n", page_id, rx, ry, rw, rh, dsi_texpack_rects_.size());
             out.clear();
             return false;
         }
         if (tp_page.data_bytes == 0) {
+            std::printf("TP_MISS p=%d %d,%d %dx%d n=%zu\n", page_id, rx, ry, rw, rh, dsi_texpack_rects_.size());
             out.clear();
             return false;
         }
@@ -2623,6 +2691,141 @@ void GameAssets::dsi_tile_view_params(Canvas &canvas,
     out_vsy_q16 = static_cast<std::int32_t>(view_sy_ * scale * 65536.0 + 0.5);
 }
 
+void GameAssets::get_dsi_view_params(Canvas &canvas,
+                                     std::int32_t &vx_q8,
+                                     std::int32_t &vy_q8,
+                                     std::int32_t &px_q8,
+                                     std::int32_t &py_q8,
+                                     std::int32_t &sx_q16,
+                                     std::int32_t &sy_q16,
+                                     bool &unit_scale,
+                                     std::uint32_t &cache_gen,
+                                     std::uint32_t &evict_gen) const noexcept {
+    dsi_tile_view_params(canvas, vx_q8, vy_q8, px_q8, py_q8, sx_q16, sy_q16);
+    unit_scale = (sx_q16 == 65536 && sy_q16 == 65536);
+    cache_gen = cache_generation_;
+    evict_gen = g_dsi_evict_gen;
+}
+
+bool GameAssets::populate_dsi_tile_cache(Canvas &canvas,
+                                         DsiTileCache &tc,
+                                         int id,
+                                         int source_x,
+                                         int source_y,
+                                         int width,
+                                         int height,
+                                         double sx,
+                                         double sy,
+                                         unsigned color,
+                                         std::uint32_t tile_data) {
+    constexpr std::uint32_t mirror_mask = 1U << 28;
+    constexpr std::uint32_t flip_mask = 1U << 29;
+    constexpr std::uint32_t rotate_mask = 1U << 30;
+    const auto transform = tile_data & (mirror_mask | flip_mask | rotate_mask);
+    if (tc.valid && tc.cache_gen == cache_generation_ && tc.evict_gen == g_dsi_evict_gen &&
+        canvas.gpu_target()) {
+        return true;
+    }
+    if (!canvas.gpu_target() || (transform & rotate_mask) || id < 0 ||
+        static_cast<std::size_t>(id) >= backgrounds_.size() || !backgrounds_[static_cast<std::size_t>(id)] ||
+        !background_regions_[static_cast<std::size_t>(id)] || (color >> 24) == 0 || sx == 0 || sy == 0) {
+        return false;
+    }
+    const auto &r = *background_regions_[static_cast<std::size_t>(id)];
+    if (r.page < 0 || static_cast<std::size_t>(r.page) >= pages_.size()) {
+        return false;
+    }
+    const int left = std::max(source_x, r.tx), top = std::max(source_y, r.ty),
+              right = std::min(source_x + width, r.tx + r.tw),
+              bottom = std::min(source_y + height, r.ty + r.th);
+    if (right <= left || bottom <= top) {
+        return false;
+    }
+    const int cut_x = r.tw > 0 ? r.x + (left - r.tx) * r.w / r.tw : r.x + (left - r.tx);
+    const int cut_y = r.th > 0 ? r.y + (top - r.ty) * r.h / r.th : r.y + (top - r.ty);
+    const int cut_w = r.tw > 0 ? std::max(1, (right - left) * r.w / r.tw) : (right - left);
+    const int cut_h = r.th > 0 ? std::max(1, (bottom - top) * r.h / r.th) : (bottom - top);
+    const int page_w = pages_[static_cast<std::size_t>(r.page)].width;
+    const int page_h = pages_[static_cast<std::size_t>(r.page)].height;
+    const bool allow_cut_cache =
+        cut_w > 0 && cut_h > 0 &&
+        ((cut_w <= 256 && cut_h <= 256) ||
+         ((page_w > 512 || page_h > 512) && cut_w <= 512 && cut_h <= 512));
+    if (!allow_cut_cache) {
+        return false;
+    }
+    const std::uint64_t cut_key =
+        (static_cast<std::uint64_t>(cache_generation_) << 56) | 0x0040000000000000ULL |
+        (static_cast<std::uint64_t>(r.page) << 40) |
+        (static_cast<std::uint64_t>(cut_x & 0x3FF) << 30) |
+        (static_cast<std::uint64_t>(cut_y & 0x3FF) << 20) |
+        (static_cast<std::uint64_t>(cut_w & 0x3FF) << 10) |
+        static_cast<std::uint64_t>(cut_h & 0x3FF);
+    DsiTexHandle th = dsi_gpu_resolve_cached_image(cut_key);
+    if (th.gl_id <= 0) {
+        if (read_dsi_texpack_region_rgb5a1(r.page, cut_x, cut_y, cut_w, cut_h, dsi_sub_pixels_u16_)) {
+            dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, cut_w, cut_h, cut_key);
+        } else {
+            const auto &page = load_page(r.page);
+            if (!page.pixels.empty() && page.width > 0 && page.height > 0) {
+                dsi_gpu_preload_image(page.pixels, page.width, cut_x, cut_y, cut_w, cut_h, cut_key);
+            }
+        }
+        th = dsi_gpu_resolve_cached_image(cut_key);
+    }
+    if (th.gl_id <= 0) {
+        return false;
+    }
+    std::int16_t s0 = 0, t0 = 0;
+    std::int16_t s1 = static_cast<std::int16_t>(th.used_w << 4);
+    std::int16_t t1 = static_cast<std::int16_t>(th.used_h << 4);
+    if (transform & mirror_mask) std::swap(s0, s1);
+    if (transform & flip_mask) std::swap(t0, t1);
+    const unsigned rgb = color & 0xffffffU;
+    tc.gl_id = th.gl_id;
+    tc.s0 = s0; tc.t0 = t0; tc.s1 = s1; tc.t1 = t1;
+    tc.dx_off_q8 = static_cast<std::int32_t>(static_cast<double>(left - source_x) * sx * 256.0);
+    tc.dy_off_q8 = static_cast<std::int32_t>(static_cast<double>(top - source_y) * sy * 256.0);
+    tc.dw_q8 = static_cast<std::int32_t>(static_cast<double>(right - left) * sx * 256.0);
+    tc.dh_q8 = static_cast<std::int32_t>(static_cast<double>(bottom - top) * sy * 256.0);
+    tc.tint = ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
+    tc.a8 = static_cast<std::uint8_t>(color >> 24);
+    tc.cache_gen = cache_generation_;
+    tc.evict_gen = dsi_gpu_evict_generation();
+    tc.memo.valid = 0;
+    tc.valid = 1;
+    return true;
+}
+
+bool GameAssets::build_dsi_static_tile_quad(Canvas &canvas,
+                                            DsiTileCache &tc,
+                                            int id,
+                                            int source_x,
+                                            int source_y,
+                                            int width,
+                                            int height,
+                                            float x,
+                                            float y,
+                                            double sx,
+                                            double sy,
+                                            unsigned color,
+                                            std::uint32_t tile_data,
+                                            DsiStaticTileQuad &out_quad) {
+    constexpr std::uint32_t rotate_mask = 1U << 30;
+    if ((tile_data & rotate_mask) != 0u ||
+        !populate_dsi_tile_cache(canvas, tc, id, source_x, source_y, width, height, sx, sy, color, tile_data)) {
+        return false;
+    }
+    const std::int32_t rx_q8 =
+        static_cast<std::int32_t>(x * 256.0f + (x >= 0.0f ? 0.5f : -0.5f)) + tc.dx_off_q8;
+    const std::int32_t ry_q8 =
+        static_cast<std::int32_t>(y * 256.0f + (y >= 0.0f ? 0.5f : -0.5f)) + tc.dy_off_q8;
+    out_quad = {tc.gl_id, rx_q8, ry_q8, tc.dw_q8, tc.dh_q8,
+                tc.s0, tc.t0, tc.s1, tc.t1, tc.tint, tc.a8};
+    return true;
+}
+
+[[gnu::section(".twl"), gnu::optimize("O3"), gnu::target("arm"), gnu::hot]]
 void GameAssets::draw_tile_dsi_cached(Canvas &canvas,
                                       DsiTileCache &tc,
                                       int id,
@@ -2636,113 +2839,22 @@ void GameAssets::draw_tile_dsi_cached(Canvas &canvas,
                                       double sy,
                                       unsigned color,
                                       std::uint32_t tile_data) {
-    constexpr std::uint32_t mirror_mask = 1U << 28;
-    constexpr std::uint32_t flip_mask = 1U << 29;
-    constexpr std::uint32_t rotate_mask = 1U << 30;
-    const auto transform = tile_data & (mirror_mask | flip_mask | rotate_mask);
-    if (tc.valid && tc.cache_gen == cache_generation_ && tc.evict_gen == g_dsi_evict_gen &&
-        canvas.gpu_target()) {
-        static std::uint32_t s_view_gen = 0;
-        static double s_lsc = -1e300;
-        static std::int32_t s_vx_q8 = 0, s_vy_q8 = 0, s_px_q8 = 0, s_py_q8 = 0, s_sx_q16 = 0, s_sy_q16 = 0;
-        static bool s_unit_scale = false;
-        const double sc = canvas.render_scale();
-        if (s_view_gen != view_gen_ || sc != s_lsc) {
-            s_view_gen = view_gen_;
-            s_lsc = sc;
-            s_vx_q8 = static_cast<std::int32_t>(view_x_ * 256.0 + (view_x_ >= 0.0 ? 0.5 : -0.5));
-            s_vy_q8 = static_cast<std::int32_t>(view_y_ * 256.0 + (view_y_ >= 0.0 ? 0.5 : -0.5));
-            s_px_q8 = static_cast<std::int32_t>(port_x_ * sc * 256.0 + (port_x_ >= 0.0 ? 0.5 : -0.5));
-            s_py_q8 = static_cast<std::int32_t>(port_y_ * sc * 256.0 + (port_y_ >= 0.0 ? 0.5 : -0.5));
-            s_sx_q16 = static_cast<std::int32_t>(view_sx_ * sc * 65536.0 + 0.5);
-            s_sy_q16 = static_cast<std::int32_t>(view_sy_ * sc * 65536.0 + 0.5);
-            s_unit_scale = (s_sx_q16 == 65536 && s_sy_q16 == 65536);
-        }
-        const std::int32_t rx_q8 = static_cast<std::int32_t>(x * 256.0f + (x >= 0.0f ? 0.5f : -0.5f)) + tc.dx_off_q8;
-        const std::int32_t ry_q8 = static_cast<std::int32_t>(y * 256.0f + (y >= 0.0f ? 0.5f : -0.5f)) + tc.dy_off_q8;
-        std::int32_t dx_q8, dy_q8, dw_q8, dh_q8;
-        if (s_unit_scale) {
-            dx_q8 = rx_q8 - s_vx_q8 + s_px_q8;
-            dy_q8 = ry_q8 - s_vy_q8 + s_py_q8;
-            dw_q8 = tc.dw_q8;
-            dh_q8 = tc.dh_q8;
-        } else {
-            dx_q8 = static_cast<std::int32_t>((static_cast<std::int64_t>(rx_q8 - s_vx_q8) * s_sx_q16) >> 16) + s_px_q8;
-            dy_q8 = static_cast<std::int32_t>((static_cast<std::int64_t>(ry_q8 - s_vy_q8) * s_sy_q16) >> 16) + s_py_q8;
-            dw_q8 = static_cast<std::int32_t>((static_cast<std::int64_t>(tc.dw_q8) * s_sx_q16) >> 16);
-            dh_q8 = static_cast<std::int32_t>((static_cast<std::int64_t>(tc.dh_q8) * s_sy_q16) >> 16);
-        }
-        dsi_gpu_draw_sub_quad_fixed(tc.gl_id, dx_q8, dy_q8, dw_q8, dh_q8,
-                                    tc.s0, tc.t0, tc.s1, tc.t1, tc.tint, tc.a8);
+    if (populate_dsi_tile_cache(canvas, tc, id, source_x, source_y, width, height, sx, sy, color, tile_data)) {
+        static dsi::draw::ViewCache s_tile_vc{};
+        dsi::draw::sync_view(s_tile_vc, view_gen_, canvas.render_scale(),
+                             view_x_, view_y_, port_x_, port_y_, view_sx_, view_sy_);
+        dsi::draw::emit_quad_cached_f(s_tile_vc, tc.memo, x, y,
+                                      tc.dx_off_q8, tc.dy_off_q8, tc.dw_q8, tc.dh_q8,
+                                      tc.gl_id, tc.s0, tc.t0, tc.s1, tc.t1, tc.tint, tc.a8);
         return;
-    }
-    if (canvas.gpu_target() && !(transform & rotate_mask) && id >= 0 &&
-        static_cast<std::size_t>(id) < backgrounds_.size() && backgrounds_[static_cast<std::size_t>(id)] &&
-        background_regions_[static_cast<std::size_t>(id)] && (color >> 24) != 0 && sx != 0 && sy != 0) {
-        const auto &r = *background_regions_[static_cast<std::size_t>(id)];
-        if (r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
-            const int left = std::max(source_x, r.tx), top = std::max(source_y, r.ty),
-                      right = std::min(source_x + width, r.tx + r.tw),
-                      bottom = std::min(source_y + height, r.ty + r.th);
-            if (right <= left || bottom <= top)
-                return;
-            const int cut_x = r.tw > 0 ? r.x + (left - r.tx) * r.w / r.tw : r.x + (left - r.tx);
-            const int cut_y = r.th > 0 ? r.y + (top - r.ty) * r.h / r.th : r.y + (top - r.ty);
-            const int cut_w = r.tw > 0 ? std::max(1, (right - left) * r.w / r.tw) : (right - left);
-            const int cut_h = r.th > 0 ? std::max(1, (bottom - top) * r.h / r.th) : (bottom - top);
-            const int page_w = pages_[static_cast<std::size_t>(r.page)].width;
-            const int page_h = pages_[static_cast<std::size_t>(r.page)].height;
-            const bool allow_cut_cache =
-                cut_w > 0 && cut_h > 0 &&
-                ((cut_w <= 256 && cut_h <= 256) ||
-                 ((page_w > 512 || page_h > 512) && cut_w <= 512 && cut_h <= 512));
-            if (allow_cut_cache) {
-                const std::uint64_t cut_key =
-                    (static_cast<std::uint64_t>(cache_generation_) << 56) | 0x0040000000000000ULL |
-                    (static_cast<std::uint64_t>(r.page) << 40) |
-                    (static_cast<std::uint64_t>(cut_x & 0x3FF) << 30) |
-                    (static_cast<std::uint64_t>(cut_y & 0x3FF) << 20) |
-                    (static_cast<std::uint64_t>(cut_w & 0x3FF) << 10) |
-                    static_cast<std::uint64_t>(cut_h & 0x3FF);
-                DsiTexHandle th = dsi_gpu_resolve_cached_image(cut_key);
-                if (th.gl_id <= 0) {
-                    if (read_dsi_texpack_region_rgb5a1(r.page, cut_x, cut_y, cut_w, cut_h, dsi_sub_pixels_u16_)) {
-                        dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, cut_w, cut_h, cut_key);
-                    } else {
-                        const auto &page = load_page(r.page);
-                        if (!page.pixels.empty() && page.width > 0 && page.height > 0) {
-                            dsi_gpu_preload_image(page.pixels, page.width, cut_x, cut_y, cut_w, cut_h, cut_key);
-                        }
-                    }
-                    th = dsi_gpu_resolve_cached_image(cut_key);
-                }
-                if (th.gl_id > 0) {
-                    std::int16_t s0 = 0, t0 = 0;
-                    std::int16_t s1 = static_cast<std::int16_t>(th.used_w << 4);
-                    std::int16_t t1 = static_cast<std::int16_t>(th.used_h << 4);
-                    if (transform & mirror_mask) std::swap(s0, s1);
-                    if (transform & flip_mask) std::swap(t0, t1);
-                    const unsigned rgb = color & 0xffffffU;
-                    tc.gl_id = th.gl_id;
-                    tc.s0 = s0; tc.t0 = t0; tc.s1 = s1; tc.t1 = t1;
-                    tc.dx_off_q8 = static_cast<std::int32_t>(static_cast<double>(left - source_x) * sx * 256.0);
-                    tc.dy_off_q8 = static_cast<std::int32_t>(static_cast<double>(top - source_y) * sy * 256.0);
-                    tc.dw_q8 = static_cast<std::int32_t>(static_cast<double>(right - left) * sx * 256.0);
-                    tc.dh_q8 = static_cast<std::int32_t>(static_cast<double>(bottom - top) * sy * 256.0);
-                    tc.tint = ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
-                    tc.a8 = static_cast<std::uint8_t>(color >> 24);
-                    tc.cache_gen = cache_generation_;
-                    tc.evict_gen = dsi_gpu_evict_generation();
-                    tc.valid = 1;
-                    draw_tile_dsi_cached(canvas, tc, id, source_x, source_y, width, height, x, y, sx, sy, color, tile_data);
-                    return;
-                }
-            }
-        }
     }
     draw_tile(canvas, id, source_x, source_y, width, height,
               static_cast<double>(x), static_cast<double>(y), sx, sy, color, tile_data);
 }
+#endif
+#if REGML_DSI
+static std::uint64_t s_dsi_tc_cur_view[6] = {};
+static std::uint64_t s_dsi_tc_saved_view[6] = {};
 #endif
 void GameAssets::view(double x, double y, double sx, double sy, double px, double py) {
     if (!std::isfinite(x + y + sx + sy + px + py))
@@ -2755,6 +2867,12 @@ void GameAssets::view(double x, double y, double sx, double sy, double px, doubl
     port_y_ = py;
 #if REGML_DSI
     ++view_gen_;
+    s_dsi_tc_cur_view[0] = regml::bit_cast<std::uint64_t>(x);
+    s_dsi_tc_cur_view[1] = regml::bit_cast<std::uint64_t>(y);
+    s_dsi_tc_cur_view[2] = regml::bit_cast<std::uint64_t>(sx);
+    s_dsi_tc_cur_view[3] = regml::bit_cast<std::uint64_t>(sy);
+    s_dsi_tc_cur_view[4] = regml::bit_cast<std::uint64_t>(px);
+    s_dsi_tc_cur_view[5] = regml::bit_cast<std::uint64_t>(py);
     view_line_scale_ = (sx == sy) ? std::fabs(sx) : std::sqrt(std::fabs(sx * sy));
 #endif
 }
@@ -2970,11 +3088,15 @@ void GameAssets::blit(Canvas &canvas,
         if (dsi_gpu_cached_image(r.w, r.h, fx, fy, fw, fh, angle, tint, alpha, key))
             return;
         auto blit_dsi_miss = [this, &r, fx, fy, fw, fh, angle, tint, alpha, key]() __attribute__((noinline, cold)) {
+            const auto _bt0 = dsi_timer_ticks();
             int tex_w = r.w, tex_h = r.h;
-            if (read_dsi_texpack_region_rgb5a1(r.page, r.x, r.y, r.w, r.h, dsi_sub_pixels_u16_, &tex_w, &tex_h)) {
+            const bool _tp_ok = read_dsi_texpack_region_rgb5a1(r.page, r.x, r.y, r.w, r.h, dsi_sub_pixels_u16_, &tex_w, &tex_h);
+            const auto _bt1 = dsi_timer_ticks();
+            (void)_bt0;
+            if (_tp_ok) {
                 dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, tex_w, tex_h, key);
-                if (dsi_gpu_cached_image(r.w, r.h, fx, fy, fw, fh, angle, tint, alpha, key))
-                    return;
+                (void)dsi_gpu_cached_image(r.w, r.h, fx, fy, fw, fh, angle, tint, alpha, key);
+                return;
             }
             if (r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
                 const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
@@ -3001,6 +3123,9 @@ void GameAssets::blit(Canvas &canvas,
                 if (&page == &scratch_region_)
                     release_scratch_region();
             }
+            const auto _bt3 = dsi_timer_ticks();
+            (void)_bt1;
+            (void)_bt3;
         };
         blit_dsi_miss();
         return;
@@ -3402,6 +3527,108 @@ void GameAssets::blit(Canvas &canvas,
                 tint, alpha);
         }
 }
+#if REGML_DSI
+[[gnu::section(".twl"), gnu::optimize("O3"), gnu::target("arm"), gnu::hot]]
+void GameAssets::draw_sprite_dsi_cached(Canvas &canvas,
+                                        DsiSpriteCache &sc,
+                                        int id,
+                                        double frame,
+                                        double x,
+                                        double y,
+                                        double sx,
+                                        double sy,
+                                        double angle,
+                                        unsigned color,
+                                        double alpha) {
+    if (angle != 0.0 || !canvas.gpu_target() || id < 0 || alpha <= 0.0 || sx == 0.0 || sy == 0.0) {
+        draw_sprite(canvas, id, frame, x, y, sx, sy, angle, color, alpha);
+        return;
+    }
+    const std::uint64_t sx_bits = regml::bit_cast<std::uint64_t>(sx);
+    const std::uint64_t sy_bits = regml::bit_cast<std::uint64_t>(sy);
+    const std::uint64_t a_bits = regml::bit_cast<std::uint64_t>(alpha);
+    if (!std::isfinite(frame) || frame < 0.0 || frame >= 2147483648.0) {
+        draw_sprite(canvas, id, frame, x, y, sx, sy, angle, color, alpha);
+        return;
+    }
+    const std::uint32_t fi = static_cast<std::uint32_t>(frame);
+    if (sc.valid && sc.sprite_id == id && sc.frame_idx == fi &&
+        sc.sx_bits == sx_bits && sc.sy_bits == sy_bits &&
+        sc.color == color && sc.alpha_bits == a_bits &&
+        sc.cache_gen == cache_generation_ && sc.evict_gen == g_dsi_evict_gen) {
+        static dsi::draw::ViewCache s_spr_vc{};
+        dsi::draw::sync_view(s_spr_vc, view_gen_, canvas.render_scale(),
+                                 view_x_, view_y_, port_x_, port_y_, view_sx_, view_sy_);
+        const std::uint64_t xb = regml::bit_cast<std::uint64_t>(x);
+        const std::uint64_t yb = regml::bit_cast<std::uint64_t>(y);
+        dsi::draw::emit_quad_cached(s_spr_vc, sc.memo, xb, yb, x, y,
+                                        sc.dx_off_q8, sc.dy_off_q8, sc.dw_q8, sc.dh_q8,
+                                        sc.gl_id, sc.s0, sc.t0, sc.s1, sc.t1, sc.tint, sc.a8);
+        return;
+    }
+    if (sprite_exists(unpack_sprite_reference(id))) {
+        const auto &spr = sprite(id);
+        if (!spr.frames.empty()) {
+            const auto index = frame_index(frame, spr.frames.size());
+            const auto region_index = spr.frames[index];
+            if (region_index != std::numeric_limits<std::uint32_t>::max()) {
+                const auto &r = regions_[region_index].region;
+                const std::uint64_t key = image_cache_key(r);
+                DsiTexHandle th = dsi_gpu_resolve_cached_image(key);
+                if (th.gl_id <= 0 && r.w > 0 && r.h > 0 && r.w <= 256 && r.h <= 256 &&
+                    r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
+                    int tex_w = 0, tex_h = 0;
+                    if (read_dsi_texpack_region_rgb5a1(r.page, r.x, r.y, r.w, r.h, dsi_sub_pixels_u16_, &tex_w, &tex_h)) {
+                        dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, tex_w > 0 ? tex_w : r.w, tex_h > 0 ? tex_h : r.h, key);
+                        th = dsi_gpu_resolve_cached_image(key);
+                    }
+                }
+                if (th.gl_id > 0) {
+                    const double asx = std::fabs(sx), asy = std::fabs(sy);
+                    std::int16_t s0 = 0, t0 = 0;
+                    std::int16_t s1 = static_cast<std::int16_t>(th.used_w << 4);
+                    std::int16_t t1 = static_cast<std::int16_t>(th.used_h << 4);
+                    if (sx < 0.0) std::swap(s0, s1);
+                    if (sy < 0.0) std::swap(t0, t1);
+                    const double ox_l = static_cast<double>(r.tx - spr.ox) * sx;
+                    const double oy_l = static_cast<double>(r.ty - spr.oy) * sy;
+                    if (r.tw <= 0 || r.th <= 0) {
+                        draw_sprite(canvas, id, frame, x, y, sx, sy, angle, color, alpha);
+                        return;
+                    }
+                    const double dw = static_cast<double>(r.tw) * asx;
+                    const double dh = static_cast<double>(r.th) * asy;
+                    const double dx_off = (sx < 0.0) ? (ox_l - dw) : ox_l;
+                    const double dy_off = (sy < 0.0) ? (oy_l - dh) : oy_l;
+                    const unsigned rgb = color & 0xffffffU;
+                    sc.gl_id = th.gl_id;
+                    sc.sprite_id = id;
+                    sc.frame_idx = static_cast<std::uint32_t>(index);
+                    sc.s0 = s0; sc.t0 = t0; sc.s1 = s1; sc.t1 = t1;
+                    sc.dx_off_q8 = static_cast<std::int32_t>(dx_off * 256.0 + (dx_off >= 0.0 ? 0.5 : -0.5));
+                    sc.dy_off_q8 = static_cast<std::int32_t>(dy_off * 256.0 + (dy_off >= 0.0 ? 0.5 : -0.5));
+                    sc.dw_q8 = static_cast<std::int32_t>(dw * 256.0 + 0.5);
+                    sc.dh_q8 = static_cast<std::int32_t>(dh * 256.0 + 0.5);
+                    sc.color = color;
+                    sc.tint = ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
+                    const int ai = alpha >= 1.0 ? 255 : static_cast<int>(alpha * 255.0 + 0.5);
+                    sc.a8 = static_cast<std::uint8_t>(ai > 255 ? 255 : ai);
+                    sc.sx_bits = sx_bits; sc.sy_bits = sy_bits; sc.alpha_bits = a_bits;
+                    sc.cache_gen = cache_generation_;
+                    sc.evict_gen = g_dsi_evict_gen;
+                    sc.memo.valid = 0;
+                    sc.valid = 1;
+                    if (fi == sc.frame_idx) {
+                        draw_sprite_dsi_cached(canvas, sc, id, frame, x, y, sx, sy, angle, color, alpha);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    draw_sprite(canvas, id, frame, x, y, sx, sy, angle, color, alpha);
+}
+#endif
 void GameAssets::draw_sprite(Canvas &canvas,
                              int id,
                              double frame,
@@ -4118,40 +4345,245 @@ double GameAssets::text_height(int font) const {
 }
 #if REGML_DSI
 namespace {
+struct DsiFastGlyph {
+    std::int16_t s0_q4 = 0;
+    std::int16_t t0_q4 = 0;
+    std::int16_t s1_q4 = 0;
+    std::int16_t t1_q4 = 0;
+    std::int16_t offset = 0;
+    std::uint16_t w = 0;
+    std::uint16_t h = 0;
+    std::uint16_t pad = 0;
+};
+static_assert(sizeof(DsiFastGlyph) == 16);
 struct DsiFastFontState {
+    const void *owner = nullptr;
+    const std::uint32_t *cache_gen_ptr = nullptr;
+    const std::uint32_t *view_gen_ptr = nullptr;
     int font = -1;
     std::uint32_t cache_gen = 0;
     std::uint32_t evict_gen = 0;
     int gl_id = 0;
     std::int32_t sx_q12 = 65536;
     std::int32_t sy_q12 = 65536;
-    std::int32_t ox_q12 = 0;
-    std::int32_t oy_q12 = 0;
-    double t_sx = -1.0;
-    double t_sy = -1.0;
-    double t_vx = 0.0;
-    double t_vy = 0.0;
-    double t_vsx = 0.0;
-    double t_vsy = 0.0;
-    double t_px = 0.0;
-    double t_py = 0.0;
-    double t_scale = 0.0;
+    std::int32_t ox_q12_r = 2048;
+    std::int32_t oy_q12_r = 2048;
+    std::uint32_t t_view_gen = 0;
+    std::uint64_t t_sx_bits = ~std::uint64_t{0};
+    std::uint64_t t_sy_bits = ~std::uint64_t{0};
+    std::uint64_t t_sx_raw = ~std::uint64_t{0};
+    std::uint64_t t_sy_raw = ~std::uint64_t{0};
+    std::uint64_t t_scale_bits = ~std::uint64_t{0};
     std::int32_t total_sx_q8 = 0;
     std::int32_t total_sy_q8 = 0;
+    std::int32_t vsx_q16 = 0;
+    std::int32_t vsy_q16 = 0;
+    std::int32_t ox_q16 = 0;
+    std::int32_t oy_q16 = 0;
+    bool can_fix_xform = false;
     float f_vsx_256 = 0.0f;
     float f_vsy_256 = 0.0f;
     float f_origin_x_256 = 0.0f;
     float f_origin_y_256 = 0.0f;
     unsigned last_color = 0x000000u;
     unsigned last_tint = 0x000000u;
-    double last_alpha = -1.0;
+    std::uint64_t last_alpha_bits = ~std::uint64_t{0};
     std::uint8_t last_a8 = 0;
+    int last_cw = -1;
+    int last_ch = -1;
+    std::int32_t min_w_q8 = 256;
+    std::int32_t min_h_q8 = 256;
 };
 DsiFastFontState s_dsi_fast_font{};
-inline std::int32_t dsi_fast_round_f(float v) noexcept {
+DsiFastGlyph s_dsi_fast_glyphs[128]{};
+void dsi_fast_font_invalidate_hook() noexcept {
+    s_dsi_fast_font.owner = nullptr;
+    s_dsi_fast_font.font = -1;
+}
+[[gnu::always_inline]] inline bool dsi_pos_finite_double(double d) noexcept {
+    return (regml::bit_cast<std::uint64_t>(d) - 1ULL) < 0x7FEFFFFFFFFFFFFFULL;
+}
+[[gnu::always_inline]] inline bool dsi_zero_double(double d) noexcept {
+    return (regml::bit_cast<std::uint64_t>(d) << 1) == 0;
+}
+[[gnu::always_inline]] inline std::uint64_t dsi_pack_exact_i32_or_bits(double d, std::uint64_t bits) noexcept {
+    if (d >= -2147483648.0 && d <= 2147483647.0) {
+        const auto i = static_cast<std::int32_t>(d);
+        if (static_cast<double>(i) == d)
+            return (std::uint64_t{0xFFF80001u} << 32) | static_cast<std::uint32_t>(i);
+    }
+    return bits;
+}
+[[gnu::always_inline]] inline std::int32_t dsi_fast_round_f(float v) noexcept {
     return static_cast<std::int32_t>(v >= 0.0f ? v + 0.5f : v - 0.5f);
 }
+struct DsiTextCachedQuad {
+    std::int32_t x_q8, y_q8, w_q8, h_q8;
+    std::int16_t s0_q4, t0_q4, s1_q4, t1_q4;
+    std::uint32_t tint;
+    int gl_id;
+    std::uint8_t a8;
+    std::uint8_t pad[3];
+};
+static bool s_dsi_tc_recording = false;
+static bool s_dsi_tc_valid = false;
+static std::uint32_t s_dsi_tc_count = 0;
+static constexpr std::uint32_t kDsiTcMaxQuads = 256;
+static DsiTextCachedQuad s_dsi_tc_quads[kDsiTcMaxQuads];
+static int s_dsi_tc_inst_id = -1;
+static std::uint64_t s_dsi_tc_key = 0;
+static std::uint32_t s_dsi_tc_evict_gen = 0;
+static std::uint32_t s_dsi_tc_cache_gen = 0;
+static int s_dsi_tc_cw = 0, s_dsi_tc_ch = 0;
+static std::uint32_t s_dsi_tc_rec_count = 0;
+static int s_dsi_tc_rec_inst_id = -1;
+static std::uint64_t s_dsi_tc_rec_key = 0;
+static int s_dsi_tc_rec_cw = 0, s_dsi_tc_rec_ch = 0;
+static DsiTextCachedQuad s_dsi_tc_rec_buf[kDsiTcMaxQuads];
+[[gnu::always_inline]] inline bool dsi_emit_fast_quad(const Canvas &canvas,
+                                                      std::int32_t x_q8, std::int32_t y_q8,
+                                                      std::uint16_t gw, std::uint16_t gh,
+                                                      std::int16_t s0_q4, std::int16_t t0_q4,
+                                                      std::int16_t s1_q4, std::int16_t t1_q4,
+                                                      unsigned color, double alpha) noexcept {
+    const std::uint64_t a_bits = regml::bit_cast<std::uint64_t>(alpha);
+    std::uint8_t a8 = s_dsi_fast_font.last_a8;
+    if (a_bits != s_dsi_fast_font.last_alpha_bits) {
+        if ((a_bits - 1ULL) >= 0x7FEFFFFFFFFFFFFFULL)
+            return false;
+        s_dsi_fast_font.last_alpha_bits = a_bits;
+        const int alpha_i = (a_bits >= 0x3FF0000000000000ULL)
+                                ? 255
+                                : static_cast<int>(static_cast<float>(alpha) * 255.0f + 0.5f);
+        a8 = static_cast<std::uint8_t>(alpha_i > 255 ? 255 : alpha_i);
+        s_dsi_fast_font.last_a8 = a8;
+    }
+    const int cw = canvas.width();
+    const int ch_px = canvas.height();
+    if (cw != s_dsi_fast_font.last_cw || ch_px != s_dsi_fast_font.last_ch) {
+        s_dsi_fast_font.last_cw = cw;
+        s_dsi_fast_font.last_ch = ch_px;
+        s_dsi_fast_font.min_w_q8 = std::max<std::int32_t>(256, cw);
+        s_dsi_fast_font.min_h_q8 = std::max<std::int32_t>(256, (ch_px * 4 + 1) / 3);
+    }
+    const std::int32_t w_q8 = std::max<std::int32_t>(s_dsi_fast_font.min_w_q8,
+                                                     static_cast<std::int32_t>(gw) * s_dsi_fast_font.total_sx_q8);
+    const std::int32_t h_q8 = std::max<std::int32_t>(s_dsi_fast_font.min_h_q8,
+                                                     static_cast<std::int32_t>(gh) * s_dsi_fast_font.total_sy_q8);
+    unsigned tint = s_dsi_fast_font.last_tint;
+    if (color != s_dsi_fast_font.last_color) {
+        s_dsi_fast_font.last_color = color;
+        tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
+        s_dsi_fast_font.last_tint = tint;
+    }
+    if (s_dsi_tc_recording) {
+        if (s_dsi_tc_rec_count < kDsiTcMaxQuads) {
+            auto &q = s_dsi_tc_rec_buf[s_dsi_tc_rec_count++];
+            q.x_q8 = x_q8; q.y_q8 = y_q8; q.w_q8 = w_q8; q.h_q8 = h_q8;
+            q.s0_q4 = s0_q4; q.t0_q4 = t0_q4; q.s1_q4 = s1_q4; q.t1_q4 = t1_q4;
+            q.tint = tint; q.gl_id = s_dsi_fast_font.gl_id; q.a8 = a8;
+        } else {
+            s_dsi_tc_recording = false;
+            if (s_dsi_tc_inst_id == s_dsi_tc_rec_inst_id)
+                s_dsi_tc_valid = false;
+        }
+    }
+    dsi_gpu_draw_sub_quad_fixed(s_dsi_fast_font.gl_id, x_q8, y_q8, w_q8, h_q8,
+                                s0_q4, t0_q4, s1_q4, t1_q4, tint, a8);
+    return true;
+}
 } // namespace
+
+[[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+bool dsi_draw_text_char_fast(const void *assets_ptr, const Canvas &canvas, int font,
+                             std::uint8_t ch, std::uint64_t x_raw, std::uint64_t y_raw,
+                             unsigned color, double alpha,
+                             std::uint64_t sx_raw, std::uint64_t sy_raw) noexcept {
+    if (ch >= 128 || s_dsi_fast_font.owner != assets_ptr || s_dsi_fast_font.font != font ||
+        !canvas.gpu_target() ||
+        s_dsi_fast_font.evict_gen != g_dsi_evict_gen ||
+        s_dsi_fast_font.cache_gen != *s_dsi_fast_font.cache_gen_ptr)
+        return false;
+    const std::uint64_t scale_bits = regml::bit_cast<std::uint64_t>(canvas.render_scale());
+    if (s_dsi_fast_font.t_view_gen != *s_dsi_fast_font.view_gen_ptr ||
+        s_dsi_fast_font.t_scale_bits != scale_bits ||
+        (s_dsi_fast_font.t_sx_raw != sx_raw && s_dsi_fast_font.t_sx_bits != sx_raw) ||
+        (s_dsi_fast_font.t_sy_raw != sy_raw && s_dsi_fast_font.t_sy_bits != sy_raw))
+        return false;
+    const auto &fg = s_dsi_fast_glyphs[ch];
+    if (fg.w == 0)
+        return true;
+    const std::uint32_t hi_x = static_cast<std::uint32_t>(x_raw >> 32);
+    const std::uint32_t hi_y = static_cast<std::uint32_t>(y_raw >> 32);
+    std::int32_t x_q8, y_q8;
+    if (s_dsi_fast_font.can_fix_xform && hi_x == 0xFFF80001u && hi_y == 0xFFF80001u &&
+        static_cast<std::uint32_t>(static_cast<std::int32_t>(x_raw) + 4096) <= 8192u &&
+        static_cast<std::uint32_t>(static_cast<std::int32_t>(y_raw) + 4096) <= 8192u) {
+        const std::int32_t xi = static_cast<std::int32_t>(x_raw);
+        const std::int32_t yi = static_cast<std::int32_t>(y_raw);
+        x_q8 = ((xi * s_dsi_fast_font.vsx_q16 + s_dsi_fast_font.ox_q16 + 128) >> 8) +
+               static_cast<std::int32_t>(fg.offset) * s_dsi_fast_font.total_sx_q8;
+        y_q8 = (yi * s_dsi_fast_font.vsy_q16 + s_dsi_fast_font.oy_q16 + 128) >> 8;
+    } else {
+        if (hi_x > 0xFFF80001u || hi_y > 0xFFF80001u)
+            return false;
+        const float fx = (hi_x == 0xFFF80001u) ? static_cast<float>(static_cast<std::int32_t>(x_raw))
+                                               : static_cast<float>(regml::bit_cast<double>(x_raw));
+        const float fy = (hi_y == 0xFFF80001u) ? static_cast<float>(static_cast<std::int32_t>(y_raw))
+                                               : static_cast<float>(regml::bit_cast<double>(y_raw));
+        x_q8 = dsi_fast_round_f(fx * s_dsi_fast_font.f_vsx_256 + s_dsi_fast_font.f_origin_x_256) +
+               static_cast<std::int32_t>(fg.offset) * s_dsi_fast_font.total_sx_q8;
+        y_q8 = dsi_fast_round_f(fy * s_dsi_fast_font.f_vsy_256 + s_dsi_fast_font.f_origin_y_256);
+    }
+    return dsi_emit_fast_quad(canvas, x_q8, y_q8, fg.w, fg.h,
+                              fg.s0_q4, fg.t0_q4, fg.s1_q4, fg.t1_q4, color, alpha);
+}
+[[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+bool dsi_text_cache_try_replay(int inst_id, std::uint64_t key, int cw, int ch,
+                               const void *assets_ptr) noexcept {
+    if (!s_dsi_tc_valid || s_dsi_tc_inst_id != inst_id || s_dsi_tc_key != key ||
+        s_dsi_tc_cw != cw || s_dsi_tc_ch != ch || s_dsi_fast_font.owner != assets_ptr ||
+        s_dsi_tc_evict_gen != g_dsi_evict_gen ||
+        !s_dsi_fast_font.cache_gen_ptr || s_dsi_tc_cache_gen != *s_dsi_fast_font.cache_gen_ptr ||
+        std::memcmp(s_dsi_tc_saved_view, s_dsi_tc_cur_view, sizeof(s_dsi_tc_cur_view)) != 0)
+        return false;
+    for (std::uint32_t k = 0; k < s_dsi_tc_count; ++k) {
+        const auto &q = s_dsi_tc_quads[k];
+        dsi_gpu_draw_sub_quad_fixed(q.gl_id, q.x_q8, q.y_q8, q.w_q8, q.h_q8,
+                                    q.s0_q4, q.t0_q4, q.s1_q4, q.t1_q4, q.tint, q.a8);
+    }
+    return true;
+}
+[[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+void dsi_text_cache_begin_record(int inst_id, std::uint64_t key, int cw, int ch) noexcept {
+    s_dsi_tc_recording = true;
+    s_dsi_tc_rec_count = 0;
+    s_dsi_tc_rec_inst_id = inst_id;
+    s_dsi_tc_rec_key = key;
+    s_dsi_tc_rec_cw = cw;
+    s_dsi_tc_rec_ch = ch;
+    std::memcpy(s_dsi_tc_saved_view, s_dsi_tc_cur_view, sizeof(s_dsi_tc_cur_view));
+}
+[[gnu::section(".twl"), gnu::noinline, gnu::optimize("Os")]]
+void dsi_text_cache_end_record(bool ok, std::uint64_t post_key) noexcept {
+    if (s_dsi_tc_recording && s_dsi_tc_rec_count > 0) {
+        if (ok && s_dsi_fast_font.cache_gen_ptr && s_dsi_fast_font.view_gen_ptr) {
+            for (std::uint32_t k = 0; k < s_dsi_tc_rec_count; ++k)
+                s_dsi_tc_quads[k] = s_dsi_tc_rec_buf[k];
+            s_dsi_tc_count = s_dsi_tc_rec_count;
+            s_dsi_tc_inst_id = s_dsi_tc_rec_inst_id;
+            s_dsi_tc_key = post_key;
+            s_dsi_tc_cw = s_dsi_tc_rec_cw;
+            s_dsi_tc_ch = s_dsi_tc_rec_ch;
+            s_dsi_tc_evict_gen = g_dsi_evict_gen;
+            s_dsi_tc_cache_gen = *s_dsi_fast_font.cache_gen_ptr;
+            s_dsi_tc_valid = true;
+        } else if (s_dsi_tc_inst_id == s_dsi_tc_rec_inst_id) {
+            s_dsi_tc_valid = false;
+        }
+    }
+    s_dsi_tc_recording = false;
+}
 #endif
 void GameAssets::draw_text(Canvas &canvas,
                            int font,
@@ -4166,8 +4598,10 @@ void GameAssets::draw_text(Canvas &canvas,
                            double sy,
                            double angle) {
 #if REGML_DSI
-    if (text.size() == 1 && halign == 0 && valign == 0 && angle == 0.0 &&
-        sx > 0.0 && sy > 0.0 && alpha > 0.0 && canvas.gpu_target() &&
+    if (text.size() == 1 && halign == 0 && valign == 0 && dsi_zero_double(angle) &&
+        dsi_pos_finite_double(sx) && dsi_pos_finite_double(sy) && dsi_pos_finite_double(alpha) &&
+        canvas.gpu_target() &&
+        s_dsi_fast_font.owner == this &&
         s_dsi_fast_font.font == font &&
         s_dsi_fast_font.cache_gen == cache_generation_ &&
         s_dsi_fast_font.evict_gen == g_dsi_evict_gen &&
@@ -4183,69 +4617,55 @@ void GameAssets::draw_text(Canvas &canvas,
             const auto &g = f.glyphs[ch];
             if (g.w <= 0 || g.h <= 0)
                 return;
-            if (view_sx_ > 0.0 && view_sy_ > 0.0) {
-                const double r_scale = canvas.render_scale();
-                if (sx != s_dsi_fast_font.t_sx || sy != s_dsi_fast_font.t_sy ||
-                    view_x_ != s_dsi_fast_font.t_vx || view_y_ != s_dsi_fast_font.t_vy ||
-                    view_sx_ != s_dsi_fast_font.t_vsx || view_sy_ != s_dsi_fast_font.t_vsy ||
-                    port_x_ != s_dsi_fast_font.t_px || port_y_ != s_dsi_fast_font.t_py ||
-                    r_scale != s_dsi_fast_font.t_scale) {
+            const double r_scale = canvas.render_scale();
+            const std::uint64_t sx_bits = regml::bit_cast<std::uint64_t>(sx);
+            const std::uint64_t sy_bits = regml::bit_cast<std::uint64_t>(sy);
+            const std::uint64_t scale_bits = regml::bit_cast<std::uint64_t>(r_scale);
+            const bool xform_hit = (s_dsi_fast_font.t_view_gen == view_gen_ &&
+                                    s_dsi_fast_font.t_sx_bits == sx_bits &&
+                                    s_dsi_fast_font.t_sy_bits == sy_bits &&
+                                    s_dsi_fast_font.t_scale_bits == scale_bits);
+            if (xform_hit || (dsi_pos_finite_double(view_sx_) && dsi_pos_finite_double(view_sy_))) {
+                if (!xform_hit) {
                     const float f_scale = static_cast<float>(r_scale);
                     const float f_vsx = static_cast<float>(view_sx_);
                     const float f_vsy = static_cast<float>(view_sy_);
-                    s_dsi_fast_font.t_sx = sx;
-                    s_dsi_fast_font.t_sy = sy;
-                    s_dsi_fast_font.t_vx = view_x_;
-                    s_dsi_fast_font.t_vy = view_y_;
-                    s_dsi_fast_font.t_vsx = view_sx_;
-                    s_dsi_fast_font.t_vsy = view_sy_;
-                    s_dsi_fast_font.t_px = port_x_;
-                    s_dsi_fast_font.t_py = port_y_;
-                    s_dsi_fast_font.t_scale = r_scale;
+                    s_dsi_fast_font.t_view_gen = view_gen_;
+                    s_dsi_fast_font.t_sx_bits = sx_bits;
+                    s_dsi_fast_font.t_sy_bits = sy_bits;
+                    s_dsi_fast_font.t_sx_raw = dsi_pack_exact_i32_or_bits(sx, sx_bits);
+                    s_dsi_fast_font.t_sy_raw = dsi_pack_exact_i32_or_bits(sy, sy_bits);
+                    s_dsi_fast_font.t_scale_bits = scale_bits;
                     s_dsi_fast_font.total_sx_q8 = dsi_fast_round_f(static_cast<float>(sx) * f_vsx * f_scale * 256.0f);
                     s_dsi_fast_font.total_sy_q8 = dsi_fast_round_f(static_cast<float>(sy) * f_vsy * f_scale * 256.0f);
-                    s_dsi_fast_font.f_vsx_256 = f_vsx * f_scale * 256.0f;
-                    s_dsi_fast_font.f_vsy_256 = f_vsy * f_scale * 256.0f;
-                    s_dsi_fast_font.f_origin_x_256 =
+                    const float f_vsx_256 = f_vsx * f_scale * 256.0f;
+                    const float f_vsy_256 = f_vsy * f_scale * 256.0f;
+                    const float f_ox_256 =
                         (static_cast<float>(port_x_) - static_cast<float>(view_x_) * f_vsx) * f_scale * 256.0f;
-                    s_dsi_fast_font.f_origin_y_256 =
+                    const float f_oy_256 =
                         (static_cast<float>(port_y_) - static_cast<float>(view_y_) * f_vsy) * f_scale * 256.0f;
+                    s_dsi_fast_font.f_vsx_256 = f_vsx_256;
+                    s_dsi_fast_font.f_vsy_256 = f_vsy_256;
+                    s_dsi_fast_font.f_origin_x_256 = f_ox_256;
+                    s_dsi_fast_font.f_origin_y_256 = f_oy_256;
+                    const bool can_fix = std::fabs(f_vsx_256) <= 1024.0f &&
+                                         std::fabs(f_vsy_256) <= 1024.0f &&
+                                         std::fabs(f_ox_256) <= 524288.0f &&
+                                         std::fabs(f_oy_256) <= 524288.0f;
+                    s_dsi_fast_font.can_fix_xform = can_fix;
+                    if (can_fix) {
+                        s_dsi_fast_font.vsx_q16 = dsi_fast_round_f(f_vsx_256 * 256.0f);
+                        s_dsi_fast_font.vsy_q16 = dsi_fast_round_f(f_vsy_256 * 256.0f);
+                        s_dsi_fast_font.ox_q16 = dsi_fast_round_f(f_ox_256 * 256.0f);
+                        s_dsi_fast_font.oy_q16 = dsi_fast_round_f(f_oy_256 * 256.0f);
+                    }
                 }
-                const std::int32_t total_sx_q8 = s_dsi_fast_font.total_sx_q8;
-                const std::int32_t total_sy_q8 = s_dsi_fast_font.total_sy_q8;
-                const std::int32_t x_q8 =
-                    dsi_fast_round_f(static_cast<float>(x) * s_dsi_fast_font.f_vsx_256 + s_dsi_fast_font.f_origin_x_256) +
-                    static_cast<std::int32_t>(g.offset) * total_sx_q8;
-                const std::int32_t y_q8 =
-                    dsi_fast_round_f(static_cast<float>(y) * s_dsi_fast_font.f_vsy_256 + s_dsi_fast_font.f_origin_y_256);
-                const std::int32_t min_w_q8 = std::max<std::int32_t>(256, canvas.width());
-                const std::int32_t min_h_q8 = std::max<std::int32_t>(256, (canvas.height() * 4 + 1) / 3);
-                const std::int32_t w_q8 = std::max<std::int32_t>(min_w_q8, static_cast<std::int32_t>(g.w) * total_sx_q8);
-                const std::int32_t h_q8 = std::max<std::int32_t>(min_h_q8, static_cast<std::int32_t>(g.h) * total_sy_q8);
-                const std::int16_t s0_q4 =
-                    static_cast<std::int16_t>(((s_dsi_fast_font.ox_q12 + g.x * s_dsi_fast_font.sx_q12 + 2048) >> 12) + 1);
-                const std::int16_t t0_q4 =
-                    static_cast<std::int16_t>(((s_dsi_fast_font.oy_q12 + g.y * s_dsi_fast_font.sy_q12 + 2048) >> 12) + 1);
-                const std::int16_t s1_q4 = static_cast<std::int16_t>(
-                    std::max<std::int32_t>(s0_q4, ((s_dsi_fast_font.ox_q12 + (g.x + g.w) * s_dsi_fast_font.sx_q12 + 2048) >> 12) - 1));
-                const std::int16_t t1_q4 = static_cast<std::int16_t>(
-                    std::max<std::int32_t>(t0_q4, ((s_dsi_fast_font.oy_q12 + (g.y + g.h) * s_dsi_fast_font.sy_q12 + 2048) >> 12) - 1));
-                unsigned tint = s_dsi_fast_font.last_tint;
-                if (color != s_dsi_fast_font.last_color) {
-                    s_dsi_fast_font.last_color = color;
-                    tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
-                    s_dsi_fast_font.last_tint = tint;
-                }
-                std::uint8_t a8 = s_dsi_fast_font.last_a8;
-                if (alpha != s_dsi_fast_font.last_alpha) {
-                    s_dsi_fast_font.last_alpha = alpha;
-                    const int alpha_i = (alpha >= 1.0) ? 255 : dsi_fast_round_f(static_cast<float>(alpha) * 255.0f);
-                    a8 = static_cast<std::uint8_t>(alpha_i < 0 ? 0 : (alpha_i > 255 ? 255 : alpha_i));
-                    s_dsi_fast_font.last_a8 = a8;
-                }
-                dsi_gpu_draw_sub_quad_fixed(s_dsi_fast_font.gl_id, x_q8, y_q8, w_q8, h_q8,
-                                            s0_q4, t0_q4, s1_q4, t1_q4, tint, a8);
-                return;
+                if (ch < 128 &&
+                    dsi_draw_text_char_fast(this, canvas, font, ch,
+                                            regml::bit_cast<std::uint64_t>(x),
+                                            regml::bit_cast<std::uint64_t>(y),
+                                            color, alpha, sx_bits, sy_bits))
+                    return;
             }
         }
     }
@@ -4487,9 +4907,48 @@ void GameAssets::draw_text(Canvas &canvas,
                 cached_entry.ox_q12 = dsi_ox_q12;
                 cached_entry.oy_q12 = dsi_oy_q12;
             }
-            if (dsi_tex.gl_id > 0) {
-                s_dsi_fast_font = {font, cache_generation_, g_dsi_evict_gen, dsi_tex.gl_id,
-                                   dsi_sx_q12, dsi_sy_q12, dsi_ox_q12, dsi_oy_q12};
+            if (dsi_tex.gl_id > 0 &&
+                !(s_dsi_fast_font.owner == this && s_dsi_fast_font.font == font &&
+                  s_dsi_fast_font.cache_gen == cache_generation_ &&
+                  s_dsi_fast_font.evict_gen == g_dsi_evict_gen &&
+                  s_dsi_fast_font.gl_id == dsi_tex.gl_id &&
+                  s_dsi_fast_font.sx_q12 == dsi_sx_q12 &&
+                  s_dsi_fast_font.sy_q12 == dsi_sy_q12 &&
+                  s_dsi_fast_font.ox_q12_r == dsi_ox_q12 + 2048 &&
+                  s_dsi_fast_font.oy_q12_r == dsi_oy_q12 + 2048)) {
+                s_dsi_fast_font = DsiFastFontState{};
+                s_dsi_fast_font.owner = this;
+                s_dsi_fast_font.cache_gen_ptr = &cache_generation_;
+                s_dsi_fast_font.view_gen_ptr = &view_gen_;
+                s_dsi_fast_font.font = font;
+                s_dsi_fast_font.cache_gen = cache_generation_;
+                s_dsi_fast_font.evict_gen = g_dsi_evict_gen;
+                s_dsi_fast_font.gl_id = dsi_tex.gl_id;
+                s_dsi_fast_font.sx_q12 = dsi_sx_q12;
+                s_dsi_fast_font.sy_q12 = dsi_sy_q12;
+                s_dsi_fast_font.ox_q12_r = dsi_ox_q12 + 2048;
+                s_dsi_fast_font.oy_q12_r = dsi_oy_q12 + 2048;
+                for (std::size_t ci = 0; ci < 128; ++ci) {
+                    auto &fg = s_dsi_fast_glyphs[ci];
+                    if (ci == '\n' || ci == '#' || !f.has_glyph[ci]) {
+                        fg.w = 0;
+                        continue;
+                    }
+                    const auto &gg = f.glyphs[ci];
+                    if (gg.w <= 0 || gg.h <= 0) {
+                        fg.w = 0;
+                        continue;
+                    }
+                    const std::int16_t s0 =
+                        static_cast<std::int16_t>(((dsi_ox_q12 + gg.x * dsi_sx_q12 + 2048) >> 12) + 1);
+                    const std::int16_t t0 =
+                        static_cast<std::int16_t>(((dsi_oy_q12 + gg.y * dsi_sy_q12 + 2048) >> 12) + 1);
+                    const std::int16_t s1 = static_cast<std::int16_t>(
+                        std::max<std::int32_t>(s0, ((dsi_ox_q12 + (gg.x + gg.w) * dsi_sx_q12 + 2048) >> 12) - 1));
+                    const std::int16_t t1 = static_cast<std::int16_t>(
+                        std::max<std::int32_t>(t0, ((dsi_oy_q12 + (gg.y + gg.h) * dsi_sy_q12 + 2048) >> 12) - 1));
+                    fg = {s0, t0, s1, t1, gg.offset, gg.w, gg.h, 0};
+                }
             }
             const int alpha_i = fast_round(static_cast<float>(alpha) * 255.0f);
             const std::uint8_t dsi_alpha8 = static_cast<std::uint8_t>(alpha_i < 0 ? 0 : (alpha_i > 255 ? 255 : alpha_i));

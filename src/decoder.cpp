@@ -148,7 +148,9 @@ Instruction decode_one(BinaryView code,
     ins.offset = static_cast<std::uint32_t>(offset);
     ins.word = code.u32(local);
     if (!known_opcode(ins.opcode()))
-        throw Error(ErrorKind::unsupported, "unknown bytecode opcode " + std::to_string(ins.word >> 24),
+        throw Error(ErrorKind::unsupported,
+                    "unknown bytecode opcode " + std::to_string(ins.word >> 24) +
+                        " pc=" + std::to_string(offset) + " b=" + std::to_string(base_offset),
                     code.origin() + offset);
     ins.type1 = static_cast<DataType>((ins.word >> 16) & 0xf);
     switch (ins.opcode()) {

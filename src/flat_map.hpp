@@ -364,13 +364,13 @@ class FlatMap {
     std::vector<std::uint8_t> occupied_;
     size_type size_ = 0;
     std::uint32_t generation_ = 0;
-    Hash hasher_{};
-    KeyEqual equal_{};
+    [[no_unique_address]] Hash hasher_{};
+    [[no_unique_address]] KeyEqual equal_{};
 
     template <class K>
     size_type hash_key(const K &key) const noexcept {
         size_type h = hasher_(key);
-        if constexpr (std::is_integral_v<std::decay_t<K>> || std::is_pointer_v<std::decay_t<K>>) {
+        if constexpr (std::is_integral_v<std::decay_t<Key>> || std::is_pointer_v<std::decay_t<Key>>) {
             if constexpr (sizeof(size_type) >= 8) {
                 h ^= h >> 30;
                 h *= static_cast<size_type>(0xbf58476d1ce4e5b9ULL);
